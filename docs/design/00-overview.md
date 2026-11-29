@@ -2,7 +2,8 @@
 
 > 状态：设计稿 v0.3（2026-10-20）
 > 范围：产品定位、目标与非目标、量化指标、系统上下文、关键决策索引。
-> 原型进度：**0.1.0 垂直切片已跑通**（安装并启动 NeoForge 1.21.1），与设计稿的偏差见 [14 实现状态](14-implementation-status.md)。
+> 没有链接的编号文档没有公开。
+> 原型进度：**0.1.0 垂直切片已跑通**（安装并启动 NeoForge 1.21.1），与设计稿的偏差见 14 实现状态。
 
 ## 0. 已确认（2026-10-20）
 
@@ -11,8 +12,8 @@
 | 许可证 | **GPL-3.0-or-later**（可合法移植 Prism/HMCL 的 GPL 代码） |
 | 微软登录 | **推迟到 M3.5**；v1.0 先交付离线账户，client id/allowlist 不阻塞 |
 | 项目名 | **nailong**，由作者本人使用；素材仍需原创或合规 |
-| M0 范围 | 解析 + 启动已有 `.minecraft`；契约见 [11](11-m0-contract.md) |
-| 首个可运行版 | 0.1.0：Windows/Linux 安装 NeoForge 1.21.1 并离线启动；状态见 [14](14-implementation-status.md) |
+| M0 范围 | 解析 + 启动已有 `.minecraft`；契约见 11 |
+| 首个可运行版 | 0.1.0：Windows/Linux 安装 NeoForge 1.21.1 并离线启动；状态见 14 |
 
 ## 1. 产品定位
 
@@ -61,8 +62,8 @@
 | 崩溃率 | 会话崩溃 **< 0.5%** | 本地匿名计数（默认关闭，需显式同意） |
 | 安装可恢复 | 任意阶段断电/取消后，再次安装能续传或修复 | 集成测试注入中断 |
 
-> 注：HMCL / Prism 的实际内存与启动时间依平台与版本差异很大，本设计不引用未经验证的数字作为对比，只设定自己的预算并持续测量。竞品定性对比见 [01 先行研究](01-prior-art.md)。
-> 初始基线（Linux + Xvfb + llvmpipe 的 egui 空窗口）：5.15 MiB / 36–40 ms / 107 MiB（软件渲染上界）。Windows 真实 GPU 预计更低；M0 复测，详见 [GUI 基线](../bench/gui-2026-10.md)。
+> 注：HMCL / Prism 的实际内存与启动时间依平台与版本差异很大，本设计不引用未经验证的数字作为对比，只设定自己的预算并持续测量。竞品定性对比见 01 先行研究。
+> 初始基线（Linux + Xvfb + llvmpipe 的 egui 空窗口）：5.15 MiB / 36–40 ms / 107 MiB（软件渲染上界）。Windows 真实 GPU 预计更低；M0 复测，详见 GUI 基线。
 
 ## 3. 支持矩阵
 
@@ -96,7 +97,7 @@
 
 ### 3.4 账户
 
-- 微软账户（OAuth2 授权码 + PKCE；设备码兜底）——**v1.1 / 待 client id allowlist，不阻塞 v1.0**。设计见 [07](07-auth-accounts.md#21-应用注册准备上线正版登录时)。
+- 微软账户（OAuth2 授权码 + PKCE；设备码兜底）——**v1.1 / 待 client id allowlist，不阻塞 v1.0**。设计见 07。
 - 离线账户（合法用于本地/局域网）。
 - authlib-injector 外置登录（v1.1）。
 - 多账户切换、令牌刷新、皮肤头像（2D）缓存。
@@ -162,16 +163,16 @@ flowchart TB
 
 | # | 决策 | 选择 | 理由 | 详见 |
 |---|---|---|---|---|
-| D1 | GUI | **egui/eframe** | 纯 Rust、单二进制、内存与体积可控、跨平台 | [02](02-tech-stack.md#2-gui-选型) |
-| D2 | 核心组织 | **一个 `nailong-core` crate + 明确模块边界** | 小团队编译快；过早拆 crate 增加样板 | [03](03-architecture.md#2-workspace-与依赖方向) |
-| D3 | 版本来源 | **官方 profile JSON + inheritsFrom 链**（非自研 patch 格式） | 与官方/Prism/MultiMC 互操作；加载器安装器天然产出这种格式 | [04](04-version-model.md#5-加载器-profile) |
-| D4 | 下载 | **自研候选 URL 下载器 + 两级缓存** | 镜像切换、续传、校验、并发都可控 | [06](06-install-download.md) |
-| D5 | Java | **优先 Mojang 官方运行时，系统 JDK 兜底** | 与游戏版本严格匹配；无需第三方 API key | [06](06-install-download.md#7-java-运行时管理) |
-| D6 | Forge | **原生 processors + 按需读取安装数据，完整安装包仅兼容兜底** | 可控进度/镜像；只取约 3 MB 核心数据；处理器依赖完整包时自动回退 | [06](06-install-download.md#6-加载器安装)、[14](14-implementation-status.md) |
-| D7 | 认证 | **授权码 + PKCE（loopback）为主，设备码兜底** | 体验好；无需 client secret | [07](07-auth-accounts.md) |
-| D8 | 存储 | **TOML 配置 + JSON 版本文件 + 文件系统，无数据库** | 轻量、可手工修复、易迁移 | [04](04-version-model.md#2-磁盘布局) |
-| D9 | 错误 | **thiserror 类型化错误 + 稳定错误码 + i18n key** | UI 可解释；日志可检索；测试可断言 | [03](03-architecture.md#5-错误模型) |
-| D10 | 许可 | **GPL-3.0-or-later（已定）** | 与 Prism/HMCL 生态一致，可合法移植 GPL 代码 | [09](09-security-legal.md#8-许可证与洁净室) |
+| D1 | GUI | **egui/eframe** | 纯 Rust、单二进制、内存与体积可控、跨平台 | 02 |
+| D2 | 核心组织 | **一个 `nailong-core` crate + 明确模块边界** | 小团队编译快；过早拆 crate 增加样板 | 03 |
+| D3 | 版本来源 | **官方 profile JSON + inheritsFrom 链**（非自研 patch 格式） | 与官方/Prism/MultiMC 互操作；加载器安装器天然产出这种格式 | 04 |
+| D4 | 下载 | **自研候选 URL 下载器 + 两级缓存** | 镜像切换、续传、校验、并发都可控 | 06 |
+| D5 | Java | **优先 Mojang 官方运行时，系统 JDK 兜底** | 与游戏版本严格匹配；无需第三方 API key | 06 |
+| D6 | Forge | **原生 processors + 按需读取安装数据，完整安装包仅兼容兜底** | 可控进度/镜像；只取约 3 MB 核心数据；处理器依赖完整包时自动回退 | 06、14 |
+| D7 | 认证 | **授权码 + PKCE（loopback）为主，设备码兜底** | 体验好；无需 client secret | 07 |
+| D8 | 存储 | **TOML 配置 + JSON 版本文件 + 文件系统，无数据库** | 轻量、可手工修复、易迁移 | 04 |
+| D9 | 错误 | **thiserror 类型化错误 + 稳定错误码 + i18n key** | UI 可解释；日志可检索；测试可断言 | 03 |
+| D10 | 许可 | **GPL-3.0-or-later（已定）** | 与 Prism/HMCL 生态一致，可合法移植 GPL 代码 | 09 |
 
 ## 7. 关键约束与风险
 

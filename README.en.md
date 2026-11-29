@@ -8,7 +8,7 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 
 [简体中文](README.md) | **English**
 
-> Current version: **0.48.3** (preview) · [Changelog](CHANGELOG.md) · [Implementation status](docs/design/14-implementation-status.md)
+> Current version: **0.48.3** (preview) · [Changelog](CHANGELOG.md)
 
 ## Why Cairn
 
@@ -30,8 +30,6 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 | ![Content · Discover](docs/screenshots/05-discover.png) | ![Screenshots](docs/screenshots/30-gallery.png) |
 | **Saves & Snapshots** | **Light Theme** |
 | ![Saves & Snapshots](docs/screenshots/08-saves.png) | ![Light Theme](docs/screenshots/25-light-home.png) |
-
-All 32 screenshots (versions, install, content manager, search, details, install confirmation, restore points, accounts, tabbed settings, `Ctrl+K`, running sessions, 900×620 narrow layouts and light theme): [docs/screenshots](docs/screenshots).
 
 ## Highlights
 
@@ -149,9 +147,8 @@ crates/
 packaging/        Linux deb/apt/polkit/desktop/icons and Windows icon
 scripts/          deb and apt repository build scripts
 docs/
-  design/         architecture and design notes (index: docs/design/00-overview.md)
-  product/        product brief (docs/product/00-brief.md)
-  screenshots/    dark, light and narrow screenshots
+  design/         selected design notes (overview: docs/design/00-overview.md)
+  screenshots/    screenshots used in the README
 ```
 
 ## Thanks

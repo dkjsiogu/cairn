@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-> 当前版本：**0.48.3**（预览版） · [完整更新日志](CHANGELOG.md) · [实现状态与边界](docs/design/14-implementation-status.md)
+> 当前版本：**0.48.3**（预览版） · [完整更新日志](CHANGELOG.md)
 
 ## 为什么是 Cairn
 
@@ -31,7 +31,7 @@
 | **存档与快照** | **浅色主题** |
 | ![存档与快照](docs/screenshots/08-saves.png) | ![浅色主题](docs/screenshots/25-light-home.png) |
 
-更多 32 张全场景截图（版本、安装、内容管理、搜索、详情、安装确认、恢复点、多账户、四栏设置、`Ctrl+K`、运行中会话、900×620 窄窗及浅色主题）：[docs/screenshots](docs/screenshots)。中文使用系统字体（Linux 上的 Noto Sans CJK，Windows 上的微软雅黑）。
+中文使用系统字体（Linux 上的 Noto Sans CJK，Windows 上的微软雅黑）。
 
 ## 核心特性
 
@@ -151,9 +151,8 @@ crates/
 packaging/        Linux deb/apt/polkit/desktop/图标 与 Windows 图标
 scripts/          deb 与 apt 仓库构建脚本
 docs/
-  design/         30 篇架构与设计文档（索引见 docs/design/00-overview.md）
-  product/        产品 brief（docs/product/00-brief.md）
-  screenshots/    全套深浅色与窄窗截图
+  design/         部分设计文档（总览见 docs/design/00-overview.md）
+  screenshots/    README 用的截图
 ```
 
 ## 致谢

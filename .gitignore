@@ -3,3 +3,27 @@
 /data
 *.log
 /dist
+
+# docs 默认只留本地；要公开的在这里逐个列出
+/docs/*
+!/docs/design/
+/docs/design/*
+!/docs/design/00-overview.md
+!/docs/design/18-ui-fog.md
+!/docs/design/19-jvm-tuning.md
+!/docs/design/20-tuning-benchmark.md
+!/docs/design/22-windows-trust.md
+!/docs/design/24-download-sources.md
+!/docs/design/26-auto-update.md
+!/docs/design/27-version-folders.md
+!/docs/design/28-export.md
+!/docs/design/30-chunk-snapshots.md
+!/docs/screenshots/
+/docs/screenshots/*
+!/docs/screenshots/motion.gif
+!/docs/screenshots/01-home.png
+!/docs/screenshots/05-discover.png
+!/docs/screenshots/08-saves.png
+!/docs/screenshots/25-light-home.png
+!/docs/screenshots/29-chunks.png
+!/docs/screenshots/30-gallery.png

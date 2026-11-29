@@ -1,6 +1,6 @@
 # 18 · 雾蓝界面
 
-> 0.33 起 `crates/nailong-ui` 的唯一视觉基线。[15](15-ui-design-system.md)、[16](16-ui-aurora.md)、[17](17-ui-deepslate.md) 只作历史记录，信息架构仍以 [产品 brief](../product/00-brief.md) 为准。
+> 0.33 起 `crates/nailong-ui` 的唯一视觉基线。15、16、17 只作历史记录，信息架构仍以产品 brief 为准（这几篇没有公开）。
 
 ## 1. 原则
 
