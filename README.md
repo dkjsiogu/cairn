@@ -155,6 +155,10 @@ docs/
   screenshots/    README 用的截图
 ```
 
+## 社区支持
+
+- [LINUX DO](https://linux.do/)：交流使用经验、反馈问题与建议。
+
 ## 致谢
 
 - [BMCLAPI](https://bmclapidoc.bangbang93.com/)（bangbang93）提供 Minecraft 和加载器的下载镜像。

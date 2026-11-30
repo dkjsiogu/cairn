@@ -151,6 +151,10 @@ docs/
   screenshots/    screenshots used in the README
 ```
 
+## Community
+
+- [LINUX DO](https://linux.do/): share your experience, report problems and make suggestions.
+
 ## Thanks
 
 - [BMCLAPI](https://bmclapidoc.bangbang93.com/) (bangbang93) for Minecraft and mod loader mirrors.
