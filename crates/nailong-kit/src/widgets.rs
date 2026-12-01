@@ -565,7 +565,9 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 pub fn open_folder(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    let _ = std::process::Command::new("explorer")
+        .arg(existing(&nailong_core::paths::absolute(path)))
+        .spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -576,9 +578,15 @@ pub fn open_folder(path: &std::path::Path) {
 pub fn reveal_file(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(path);
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        use std::os::windows::process::CommandExt;
+        let path = nailong_core::paths::absolute(path);
+        if path.exists() {
+            let _ = std::process::Command::new("explorer")
+                .raw_arg(select_arg(&path))
+                .spawn();
+        } else {
+            open_folder(&path);
+        }
     }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open")
@@ -608,6 +616,22 @@ pub fn reveal_file(path: &std::path::Path) {
             open_folder(parent);
         }
     }
+}
+
+/// 资源管理器的「打开并选中」参数。引号只能包住路径：用 `arg` 传，路径里有空格时
+/// 会把 `/select,` 一起包进引号，资源管理器认不出来，就打开「文档」。
+#[cfg(any(target_os = "windows", test))]
+fn select_arg(path: &std::path::Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    arg.push(path);
+    arg.push("\"");
+    arg
+}
+
+/// 路径不在时往上找到第一层还在的目录：给资源管理器一个不存在的路径，它也会打开「文档」。
+#[cfg(any(target_os = "windows", test))]
+fn existing(path: &std::path::Path) -> &std::path::Path {
+    path.ancestors().find(|p| p.exists()).unwrap_or(path)
 }
 
 /// 文件 URI 里的路径要百分号编码：中文目录名和空格都很常见。
@@ -1384,4 +1408,25 @@ pub fn task_card_widget(
             .request_repaint_after(std::time::Duration::from_millis(33));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_select_quotes_only_the_path() {
+        let path = std::path::Path::new(r"C:\MC\versions\1.21.1 Fabric\mods\a, b.jar");
+        assert_eq!(
+            select_arg(path),
+            r#"/select,"C:\MC\versions\1.21.1 Fabric\mods\a, b.jar""#
+        );
+    }
+
+    #[test]
+    fn missing_paths_fall_back_to_the_nearest_folder() {
+        let dir = std::env::temp_dir();
+        assert_eq!(existing(&dir.join("cairn-没有/再往下")), dir.as_path());
+        assert_eq!(existing(&dir), dir.as_path());
+    }
 }

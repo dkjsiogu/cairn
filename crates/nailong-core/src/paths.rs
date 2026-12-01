@@ -198,6 +198,12 @@ pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     Ok(strip_verbatim(real))
 }
 
+/// 绝对路径，给系统的文件管理器用：不要求存在，Windows 上斜杠统一成 `\`、
+/// 去掉 `\\?\` 前缀。资源管理器不认正斜杠和带前缀的路径。
+pub fn absolute(path: &Path) -> PathBuf {
+    strip_verbatim(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;

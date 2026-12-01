@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-> 当前版本：**0.49.0**（预览版） · [完整更新日志](CHANGELOG.md)
+> 当前版本：**0.49.1**（预览版） · [完整更新日志](CHANGELOG.md)
 
 ## 为什么是 Cairn
 
@@ -87,9 +87,9 @@
 | 平台 | 文件 | 大小 | 要求 |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | 约 9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.49.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.49.0_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.49.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.49.1_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
 | 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 9 MB | Windows 10/11，未实机测试 |
-| 服务器版 · Linux x64 (deb) | [cairn-server_0.49.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.49.0_amd64.deb) | 约 3.8 MB | 同上 |
+| 服务器版 · Linux x64 (deb) | [cairn-server_0.49.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.49.1_amd64.deb) | 约 3.8 MB | 同上 |
 
 校验值：[SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS)（缺少 Java 时启动器可自动下载官方运行时）。
 
@@ -112,7 +112,7 @@ sudo apt update && sudo apt install cairn
 或直接安装 `.deb`（会自动添加上述 apt 源，并替换旧的 `nailong` 包）：
 
 ```bash
-sudo apt install ./cairn_0.49.0_amd64.deb
+sudo apt install ./cairn_0.49.1_amd64.deb
 ```
 
 服务器版加好源后 `sudo apt install cairn-server`，或直接装 `cairn-server_*.deb`（单独装 deb 不会自动加源）。
