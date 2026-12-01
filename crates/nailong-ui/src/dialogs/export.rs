@@ -197,7 +197,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.export.name)
                         .desired_width(340.0)
-                        .frame(crate::dialogs::add_account::field_frame()),
+                        .frame(field_frame()),
                 );
             });
             ui.add_space(12.0);
@@ -206,7 +206,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.export.pack_version)
                         .desired_width(ui.available_width())
-                        .frame(crate::dialogs::add_account::field_frame()),
+                        .frame(field_frame()),
                 );
             });
         });

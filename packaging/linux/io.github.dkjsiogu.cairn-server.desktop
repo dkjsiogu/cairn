@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Cairn Server
+Name[zh_CN]=Cairn 服务器版
+GenericName=Minecraft Server Manager
+GenericName[zh_CN]=Minecraft 服务端管理
+Comment=Run and manage Minecraft servers
+Comment[zh_CN]=开服、管理 Mod、玩家和回档
+Exec=cairn-server
+Icon=io.github.dkjsiogu.cairn-server
+Terminal=false
+Categories=Game;
+Keywords=minecraft;server;forge;fabric;neoforge;
+StartupNotify=true
+StartupWMClass=cairn-server

@@ -6,17 +6,15 @@
 //! - `app`：全部状态和每一帧的流程；`msg`：后台结果回到界面的唯一入口。
 //! - `pages/`：四个一级页面（启动台、版本、内容、存档）和进度页。
 //! - `dialogs/`：盖在页面上的弹窗（设置、账户、启动参数、日志、恢复点、安装确认）。
-//! - `widgets`：通用组件；`theme`、`motion`、`rings`：配色、动效和状态圆环。
-//! - `model`：数据类型；`play`：开始游戏；`activity`：后台任务的进度；`fonts`：字体和图标。
+//! - 通用组件、配色、动效、转场和字体在 `nailong-kit`，和服务器版共用；`rings`：状态圆环。
+//! - `model`：数据类型；`play`：开始游戏；`activity`：后台任务的进度。
 //!
 //! 每个模块开头 `use crate::prelude::*;`，页面只拼装组件、改自己的状态。
 
 mod activity;
 mod app;
 mod dialogs;
-mod fonts;
 mod model;
-mod motion;
 mod msg;
 mod pages;
 mod play;
@@ -25,10 +23,8 @@ mod prelude;
 mod rings;
 #[cfg(test)]
 mod tests;
-mod theme;
-mod transition;
-mod widgets;
 
+use nailong_kit::{fonts, motion, theme, transition, widgets};
 use prelude::*;
 
 fn main() -> eframe::Result<()> {

@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-> 当前版本：**0.48.3**（预览版） · [完整更新日志](CHANGELOG.md)
+> 当前版本：**0.49.0**（预览版） · [完整更新日志](CHANGELOG.md)
 
 ## 为什么是 Cairn
 
@@ -69,12 +69,27 @@
 - **截图管理**：独立「截图」页支持总览、时间、地点、人物四个视图和搜索；游戏内截图自动写入 PNG `iTXt` 信息块（不改像素，可关闭），看图支持缩放、复制、设为世界图标与移入回收站。
 - **自动更新**：Windows 后台下载并按 `SHA256SUMS` 校验、关闭时替换；Linux deb 自动配置签名 apt 源，打开时静默升级或通过系统授权立即更新（见 [26](docs/design/26-auto-update.md)）。
 
+## 服务器版
+
+`cairn-server` 是单独的程序，用来管服务端，和启动器互不依赖，可以只装一个。
+
+- **拖进来就能管**：服务端文件夹原地接管，不搬文件；客户端文件夹、整合包转成服务端，自动停用只能在客户端用的 Mod，再试开一次服。
+- **日常都在界面里**：控制台、玩家（OP、白名单、封禁）、Mod（拖入、启停、更新、和客户端比对）、中文参数表单、全部 Mod 配置（带检查和旧版本）。
+- **回档**：开着服也能自动快照；能回档几个区块、一个玩家或整个世界。
+- **关窗口不停服**：服务器由后台进程看着，崩溃能自动重启；Linux 上关机前会先存盘。
+
+支持原版、Fabric、Forge、NeoForge。
+
+> 测试版。在 Linux 上测过，Windows 实机和多人在线还没测。第一次用请先备份服务端，有问题请提 [Issue](https://github.com/dkjsiogu/cairn/issues)。
+
 ## 下载
 
 | 平台 | 文件 | 大小 | 要求 |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | 约 9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.48.3_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.48.3_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.49.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.49.0_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 9 MB | Windows 10/11，未实机测试 |
+| 服务器版 · Linux x64 (deb) | [cairn-server_0.49.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.49.0_amd64.deb) | 约 3.8 MB | 同上 |
 
 校验值：[SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS)（缺少 Java 时启动器可自动下载官方运行时）。
 
@@ -97,8 +112,10 @@ sudo apt update && sudo apt install cairn
 或直接安装 `.deb`（会自动添加上述 apt 源，并替换旧的 `nailong` 包）：
 
 ```bash
-sudo apt install ./cairn_0.48.3_amd64.deb
+sudo apt install ./cairn_0.49.0_amd64.deb
 ```
+
+服务器版加好源后 `sudo apt install cairn-server`，或直接装 `cairn-server_*.deb`（单独装 deb 不会自动加源）。
 
 数据默认位于 `~/.local/share/cairn/.minecraft`（启动器也可用 `--root <目录>` 指定目录，或在设置中切换至已有 `.minecraft`）。如需彻底关闭系统后台更新：`sudo rm /etc/apt/apt.conf.d/52cairn-auto-update`；卸载：`sudo apt remove cairn`。
 
@@ -106,7 +123,7 @@ sudo apt install ./cairn_0.48.3_amd64.deb
 
 ## 命令行与源码构建
 
-deb 只含 GUI；从源码构建（需要 Rust 1.95+）会同时生成 GUI `cairn` 和 CLI `cairn-cli`：
+deb 只含 GUI；从源码构建（需要 Rust 1.95+）会同时生成 GUI `cairn`、服务器版 `cairn-server` 和 CLI `cairn-cli`：
 
 ```bash
 # Linux 依赖
@@ -115,7 +132,7 @@ sudo apt install build-essential pkg-config \
   libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev \
   libxkbcommon-dev libxkbcommon-x11-dev
 
-cargo build --release -p nailong-ui -p nailong-cli
+cargo build --release -p nailong-ui -p nailong-server -p nailong-cli
 # 构建 Linux deb：./scripts/build-deb.sh（产物在 dist/）
 ```
 
@@ -147,7 +164,9 @@ cairn-cli bench
 crates/
   nailong-core/   版本解析、下载/镜像、Java 与 JVM 调参、启动、整合包、内容库、恢复点、区块快照
   nailong-cli/    命令行
-  nailong-ui/     egui 图形界面
+  nailong-kit/    两个图形程序共用的配色、动效、组件
+  nailong-ui/     启动器界面（egui）
+  nailong-server/ 服务器版
 packaging/        Linux deb/apt/polkit/desktop/图标 与 Windows 图标
 scripts/          deb 与 apt 仓库构建脚本
 docs/

@@ -997,7 +997,7 @@ impl App {
                     let response = ui.add(
                         egui::TextEdit::singleline(text)
                             .desired_width(220.0)
-                            .frame(crate::dialogs::add_account::field_frame()),
+                            .frame(field_frame()),
                     );
                     if !response.has_focus() && !response.lost_focus() {
                         response.request_focus();
@@ -1357,9 +1357,7 @@ impl App {
                                                 egui::TextEdit::singleline(&mut self.install.name)
                                                     .hint_text(auto.as_str())
                                                     .desired_width(ui.available_width())
-                                                    .frame(
-                                                        crate::dialogs::add_account::field_frame(),
-                                                    ),
+                                                    .frame(field_frame()),
                                             );
                                             if response.changed() {
                                                 self.install.name_edited = true;
@@ -1659,7 +1657,7 @@ pub(crate) fn loader_tile(
     loader_glyph(
         ui.painter(),
         rect.left_top() + egui::vec2(19.0, 21.0),
-        kind,
+        kind.core(),
         glyph_color,
     );
     let sub = if enabled && !subtitle.is_empty() {

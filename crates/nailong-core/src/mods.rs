@@ -482,6 +482,50 @@ struct Query<'a> {
     mc: Option<&'a str>,
     loader: Option<Loader>,
     kind: ContentKind,
+    /// 只要能装在服务端的（CurseForge 没有这个条件）。
+    server: bool,
+}
+
+/// 给服务端找 Mod：Modrinth 上标明服务端不支持的不列。空词是热门。
+pub fn search_server(
+    query: &str,
+    mc: &str,
+    loader: Loader,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchPage> {
+    cancel::check()?;
+    let limit = limit.clamp(1, 50);
+    let make = || Query {
+        text: query,
+        modrinth_category: None,
+        curseforge_category: None,
+        sort: if query.is_empty() {
+            Sort::Popular
+        } else {
+            Sort::Relevance
+        },
+        mc: Some(mc),
+        loader: Some(loader),
+        kind: ContentKind::Mod,
+        server: true,
+    };
+    let mut page = search_modrinth(make(), offset, limit);
+    // 热门里 CurseForge 大多是同一批，还分不出客户端的；有词才一起找。
+    if !query.is_empty() && curseforge_available() {
+        match (&mut page, search_curseforge(make(), offset, limit)) {
+            (Ok(page), Ok(more)) => {
+                page.hits.extend(more.hits);
+                page.total = page.total.max(more.total);
+                page.hits
+                    .sort_by_key(|project| std::cmp::Reverse(project.downloads));
+            }
+            (Ok(page), Err(e)) => page.warnings.push(format!("CurseForge: {e}")),
+            (Err(_), Ok(more)) => page = Ok(more),
+            (Err(_), Err(_)) => {}
+        }
+    }
+    page
 }
 
 pub fn search(
@@ -513,6 +557,7 @@ pub fn search(
                 mc,
                 loader,
                 kind,
+                server: false,
             },
             offset,
             limit,
@@ -537,6 +582,7 @@ pub fn search(
                 mc,
                 loader,
                 kind,
+                server: false,
             },
             offset,
             limit,
@@ -607,6 +653,7 @@ pub fn browse(options: BrowseOptions<'_>) -> Result<SearchPage> {
                 mc,
                 loader,
                 kind,
+                server: false,
             },
             offset,
             limit,
@@ -631,6 +678,7 @@ pub fn browse(options: BrowseOptions<'_>) -> Result<SearchPage> {
                 mc,
                 loader,
                 kind,
+                server: false,
             },
             offset,
             limit,
@@ -666,6 +714,12 @@ fn search_modrinth(query: Query<'_>, offset: usize, limit: usize) -> Result<Sear
         && let Some(loader) = query.loader
     {
         facets.push(vec![format!("categories:{}", loader.modrinth_category())]);
+    }
+    if query.server {
+        facets.push(vec![
+            "server_side:required".into(),
+            "server_side:optional".into(),
+        ]);
     }
     if let Some(category) = query.modrinth_category {
         facets.push(vec![format!("categories:{category}")]);

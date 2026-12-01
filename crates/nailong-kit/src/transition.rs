@@ -39,36 +39,36 @@ struct ActiveRegion {
 
 /// 弹窗开合配置与规格。
 #[derive(Clone, Copy)]
-pub(crate) struct Spec {
-    pub(crate) duration: f64,
-    pub(crate) enter_dist: f32,
-    pub(crate) exit_dist: f32,
+pub struct Spec {
+    pub duration: f64,
+    pub enter_dist: f32,
+    pub exit_dist: f32,
 }
 
 impl Spec {
     /// 一级侧栏切页（纵向耦合滑行，柔和从容）。
-    pub(crate) const PAGE_VERTICAL: Self = Self {
+    pub const PAGE_VERTICAL: Self = Self {
         duration: 0.26,
         enter_dist: 34.0,
         exit_dist: 22.0,
     };
 
     /// 模块内钻取与返回（如 版本↔安装、已安装↔发现↔详情，横向推拉）。
-    pub(crate) const PAGE_HORIZONTAL: Self = Self {
+    pub const PAGE_HORIZONTAL: Self = Self {
         duration: 0.27,
         enter_dist: 46.0,
         exit_dist: 26.0,
     };
 
     /// 页内右侧详情或子分栏切换（轻巧柔和，不喧宾夺主）。
-    pub(crate) const SUB_PANE: Self = Self {
+    pub const SUB_PANE: Self = Self {
         duration: 0.20,
         enter_dist: 18.0,
         exit_dist: 12.0,
     };
 
     /// 页内横向子标签切换（Mod/资源包/光影、截图总览/时间/地点/人物）。
-    pub(crate) const SUB_TAB: Self = Self {
+    pub const SUB_TAB: Self = Self {
         duration: 0.21,
         enter_dist: 24.0,
         exit_dist: 14.0,
@@ -80,7 +80,7 @@ impl Spec {
 /// - `key`：当前内容标识；变化时自动用上一帧图形作为退出层，与本帧新内容同步交叉淡入滑行。
 /// - `dir_spec`：根据 `(old_key, new_key)` 返回 `(滑动方向单位向量, Spec)`。
 /// - 首次出现或父页面刚切入时自动跳过子转场，绝不与外层切页叠加重影。
-pub(crate) fn run_region<F>(
+pub fn run_region<F>(
     ui: &mut egui::Ui,
     id: egui::Id,
     key: u64,
@@ -269,7 +269,7 @@ fn modal_registry_id() -> egui::Id {
 
 /// 获取弹窗打开进度（0..=1，用于设定遮罩透明度）。
 /// 第 0 帧返回 0.0，配合 `finish_modal` 实现丝滑连续的打开过程。
-pub(crate) fn modal_enter(ctx: &egui::Context, modal_id: egui::Id) -> f32 {
+pub fn modal_enter(ctx: &egui::Context, modal_id: egui::Id) -> f32 {
     if motion::reduced() {
         return 1.0;
     }
@@ -310,7 +310,7 @@ pub(crate) fn modal_enter(ctx: &egui::Context, modal_id: egui::Id) -> f32 {
 /// - 打开阶段对整张弹窗卡片（含外框、细边、投影和全部子控件）统一施加柔和上浮与淡入。
 ///
 /// `has_backdrop`: `egui::Modal` 传 `true`（跳过索引 0 的全屏遮罩矩形），`egui::Area` 浮层传 `false`。
-pub(crate) fn finish_modal(
+pub fn finish_modal(
     ctx: &egui::Context,
     modal_id: egui::Id,
     layer_id: egui::LayerId,
@@ -362,7 +362,7 @@ pub(crate) fn finish_modal(
 }
 
 /// 每帧在全部弹窗绘制完毕后调用一次：自动为刚关闭的弹窗播放 140ms 柔和淡出回落动效。
-pub(crate) fn paint_closing_modals(ctx: &egui::Context) {
+pub fn paint_closing_modals(ctx: &egui::Context) {
     if motion::reduced() {
         return;
     }
@@ -465,7 +465,7 @@ fn theme_dissolve_layer() -> egui::LayerId {
 
 /// 切换深浅外观时启动 220ms 哑光亮度交融：按人眼亮度曲线设定起始不透明度
 /// （深→浅 0.85 单调提亮防闪白；浅→深 0.55 单调沉降防泛白），绝不触碰跨主题字体图集。
-pub(crate) fn begin_theme_dissolve(ctx: &egui::Context, old_bg: egui::Color32) {
+pub fn begin_theme_dissolve(ctx: &egui::Context, old_bg: egui::Color32) {
     if motion::reduced() {
         return;
     }
@@ -486,7 +486,7 @@ pub(crate) fn begin_theme_dissolve(ctx: &egui::Context, old_bg: egui::Color32) {
 }
 
 /// 每帧收尾时绘制深浅主题亮度交融层；220ms 后自动清除并停止重绘（空闲 CPU 为 0%）。
-pub(crate) fn paint_theme_dissolve(ctx: &egui::Context) {
+pub fn paint_theme_dissolve(ctx: &egui::Context) {
     let Some(tr) = ctx.data(|d| d.get_temp::<ThemeDissolve>(theme_dissolve_id())) else {
         return;
     };
@@ -512,7 +512,7 @@ pub(crate) fn paint_theme_dissolve(ctx: &egui::Context) {
 // ============================================================================
 
 /// 对任意 `egui::Shape` 原地平移；文字只改 `pos`，不克隆 `Arc<Galley>`。
-pub(crate) fn translate_shape_fast(shape: &mut egui::Shape, delta: egui::Vec2) {
+pub fn translate_shape_fast(shape: &mut egui::Shape, delta: egui::Vec2) {
     if delta == egui::Vec2::ZERO {
         return;
     }
@@ -531,7 +531,7 @@ pub(crate) fn translate_shape_fast(shape: &mut egui::Shape, delta: egui::Vec2) {
 }
 
 /// 对任意 `egui::Shape` 原地乘以透明度；文字直接走 GPU `opacity_factor`，零 `Galley` 深拷贝。
-pub(crate) fn fade_shape_fast(shape: &mut egui::Shape, opacity: f32) {
+pub fn fade_shape_fast(shape: &mut egui::Shape, opacity: f32) {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity >= 0.999 {
         return;
@@ -560,7 +560,7 @@ pub(crate) fn fade_shape_fast(shape: &mut egui::Shape, opacity: f32) {
     }
 }
 
-pub(crate) fn hash_u64(value: &impl Hash) -> u64 {
+pub fn hash_u64(value: &impl Hash) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()

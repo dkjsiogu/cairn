@@ -1,0 +1,23 @@
+[package]
+name = "nailong-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cairn-server"
+path = "src/main.rs"
+
+[dependencies]
+nailong-core = { path = "../nailong-core" }
+nailong-kit = { path = "../nailong-kit" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+image.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

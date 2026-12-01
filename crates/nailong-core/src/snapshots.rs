@@ -561,14 +561,42 @@ fn is_region_path(relative: &str) -> bool {
 
 // ───────────────────────── 快照 ─────────────────────────
 
-pub fn backup(game_dir: &Path, world: &str) -> Result<Snapshot> {
-    let _guard = lock();
-    backup_locked(game_dir, world, None)
+/// 一个世界和它的快照放在哪。启动器的世界在 `saves/` 下；服务端的世界在服务端文件夹里，
+/// 快照放在别处。
+#[derive(Debug, Clone)]
+pub struct Site {
+    /// 快照仓库在 `base/backups/repo`。
+    pub base: PathBuf,
+    /// 快照归在哪个名字下。
+    pub world: String,
+    /// 世界文件夹。
+    pub dir: PathBuf,
 }
 
-fn backup_locked(game_dir: &Path, world: &str, note: Option<&str>) -> Result<Snapshot> {
-    let world = safe_name(world)?;
-    let source = saves::saves_dir(game_dir).join(world);
+impl Site {
+    fn save(game_dir: &Path, world: &str) -> Result<Self> {
+        let world = safe_name(world)?;
+        Ok(Self {
+            base: game_dir.to_path_buf(),
+            world: world.to_string(),
+            dir: saves::saves_dir(game_dir).join(world),
+        })
+    }
+}
+
+pub fn backup(game_dir: &Path, world: &str) -> Result<Snapshot> {
+    backup_site(&Site::save(game_dir, world)?, None)
+}
+
+pub fn backup_site(site: &Site, note: Option<&str>) -> Result<Snapshot> {
+    let _guard = lock();
+    backup_locked(site, note)
+}
+
+fn backup_locked(site: &Site, note: Option<&str>) -> Result<Snapshot> {
+    let game_dir = site.base.as_path();
+    let world = safe_name(&site.world)?;
+    let source = site.dir.clone();
     if !source.join("level.dat").is_file() {
         return Err(Error::Plain(format!("找不到存档: {world}")));
     }
@@ -763,6 +791,31 @@ pub fn restore(game_dir: &Path, world: &str, id: &str) -> Result<PathBuf> {
     if target.exists() {
         target = saves.join(format!("{}-restored-{}", snapshot.world, now()));
     }
+    extract(game_dir, &snapshot, &target)?;
+    Ok(target)
+}
+
+/// 把快照整份写进一个新文件夹。
+pub fn restore_to(site: &Site, id: &str, target: &Path) -> Result<()> {
+    let _guard = lock();
+    if target.exists() {
+        return Err(Error::Plain(format!("已经有了：{}", target.display())));
+    }
+    extract(&site.base, &load(&site.base, &site.world, id)?, target)
+}
+
+/// 快照里一个文件的内容；没有这个文件时为 None。
+pub fn read_file(site: &Site, id: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let _guard = lock();
+    let snapshot = load(&site.base, &site.world, id)?;
+    let Some(entry) = snapshot.files.iter().find(|f| f.path == path) else {
+        return Ok(None);
+    };
+    let mut store = Store::open(&site.base)?;
+    file_bytes(&mut store, entry).map(Some)
+}
+
+fn extract(game_dir: &Path, snapshot: &Snapshot, target: &Path) -> Result<()> {
     let mut store = Store::open(game_dir)?;
     for file in &snapshot.files {
         let relative = safe_relative(&file.path)?;
@@ -781,7 +834,7 @@ pub fn restore(game_dir: &Path, world: &str, id: &str) -> Result<PathBuf> {
         let dest = target.join(safe_relative(dir)?);
         fs::create_dir_all(&dest).map_err(|e| crate::error::io(&dest, e))?;
     }
-    Ok(target)
+    Ok(())
 }
 
 /// 对象库的对象数和占用字节数（用于界面展示“仓库”规模）。
@@ -1082,10 +1135,15 @@ fn check_dim(dim: &str) -> Result<()> {
 }
 
 pub fn chunk_map(game_dir: &Path, world: &str, id: &str, dim: &str) -> Result<ChunkMap> {
+    chunk_map_site(&Site::save(game_dir, world)?, id, dim)
+}
+
+pub fn chunk_map_site(site: &Site, id: &str, dim: &str) -> Result<ChunkMap> {
+    let (game_dir, world) = (site.base.as_path(), site.world.as_str());
     check_dim(dim)?;
     let _guard = lock();
     let snapshot = load(game_dir, world, id)?;
-    let world_dir = saves::saves_dir(game_dir).join(&snapshot.world);
+    let world_dir = site.dir.clone();
     let prefix = format!("{}/", join_dir(dim, "region"));
     let mut saved: HashMap<(i32, i32), u32> = HashMap::new();
     let mut store = Store::open(game_dir)?;
@@ -1185,10 +1243,15 @@ pub struct ChunkRestore {
 /// 把世界里 `area` 这片区块换回快照里的样子：地形、实体和兴趣点一起换。
 /// 快照里没有的区块会被删掉，下次进游戏重新生成。动手之前先自动快照一份当前的世界。
 pub fn restore_chunks(game_dir: &Path, world: &str, id: &str, area: &Area) -> Result<ChunkRestore> {
+    restore_chunks_site(&Site::save(game_dir, world)?, id, area)
+}
+
+pub fn restore_chunks_site(site: &Site, id: &str, area: &Area) -> Result<ChunkRestore> {
+    let (game_dir, world) = (site.base.as_path(), site.world.as_str());
     check_dim(&area.dim)?;
     let _guard = lock();
     let snapshot = load(game_dir, world, id)?;
-    let world_dir = saves::saves_dir(game_dir).join(&snapshot.world);
+    let world_dir = site.dir.clone();
     if !world_dir.join("level.dat").is_file() {
         return Err(Error::Plain(
             "这个世界已经不在了，先整份恢复再回档区块".into(),
@@ -1286,7 +1349,7 @@ pub fn restore_chunks(game_dir: &Path, world: &str, id: &str, area: &Area) -> Re
             before: None,
         });
     }
-    let before = backup_locked(game_dir, &snapshot.world, Some("回档区块前"))?;
+    let before = backup_locked(site, Some("回档区块前"))?;
     for (path, data) in writes {
         match data {
             Some(bytes) => crate::paths::write_atomic(&path, &bytes)?,
@@ -1304,9 +1367,13 @@ pub fn restore_chunks(game_dir: &Path, world: &str, id: &str, area: &Area) -> Re
 }
 
 /// 游戏打开世界时会锁住 `session.lock`。Windows 上锁是强制的，能直接看出来；
-/// 其他系统上 Java 的锁和这里的锁互不相认，靠界面那边「这个版本在运行」的判断。
-fn world_in_use(world_dir: &Path) -> bool {
+/// Linux 上 Java 用的是 POSIX 锁，和标准库的锁互不相认，看 `/proc/locks`。
+pub fn world_in_use(world_dir: &Path) -> bool {
     let path = world_dir.join("session.lock");
+    #[cfg(target_os = "linux")]
+    if posix_locked(&path) {
+        return true;
+    }
     let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
         return false;
     };
@@ -1318,6 +1385,26 @@ fn world_in_use(world_dir: &Path) -> bool {
         Err(fs::TryLockError::WouldBlock) => true,
         Err(fs::TryLockError::Error(_)) => false,
     }
+}
+
+/// 有没有进程用 POSIX 锁锁着这个文件：按 inode 在 `/proc/locks` 里找。
+#[cfg(target_os = "linux")]
+fn posix_locked(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(locks) = fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    // 设备号在容器、btrfs 上对不上，只比 inode；同号的误认只会让人多等一下，不会弄坏东西。
+    let inode = meta.ino().to_string();
+    locks.lines().any(|line| {
+        line.split_whitespace().any(|w| w == "POSIX")
+            && line
+                .split_whitespace()
+                .any(|w| w.matches(':').count() == 2 && w.rsplit(':').next() == Some(&inode))
+    })
 }
 
 // ───────────────────────── 工具 ─────────────────────────

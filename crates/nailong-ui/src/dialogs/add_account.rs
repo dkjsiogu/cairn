@@ -564,14 +564,6 @@ pub(crate) fn finish_external(
     account
 }
 
-pub(crate) fn field_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(t::surface())
-        .stroke(egui::Stroke::new(1.0, t::control()))
-        .corner_radius(motion::R)
-        .inner_margin(egui::Margin::symmetric(10, 7))
-}
-
 /// Mojang 对正版名字的规矩：3–16 个英文字母、数字或下划线。
 pub(crate) fn valid_player_name(name: &str) -> bool {
     (3..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

@@ -28,6 +28,11 @@
   <url type="bugtracker">https://github.com/dkjsiogu/cairn/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.49.0" date="2026-12-01">
+      <description>
+        <p>Cairn server edition (beta), a separate program for running Minecraft servers, is now released alongside the launcher. In the launcher, the chunk rollback map shrinks in short windows so its buttons stay visible.</p>
+      </description>
+    </release>
     <release version="0.48.3" date="2026-11-26">
       <description>
         <p>Snapshots no longer skip files over 512 MB. Large files are backed up and restored in chunks without loading them into memory.</p>

@@ -1,0 +1,11 @@
+[package]
+name = "nailong-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nailong-core = { path = "../nailong-core" }
+eframe.workspace = true
+image.workspace = true

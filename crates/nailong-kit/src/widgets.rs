@@ -6,7 +6,7 @@ use crate::prelude::*;
 /// Four-block pixel spinner. Used anywhere the old egui arc spinner was;
 /// it keeps the whole shell on the same grid and only requests frames while
 /// it is actually visible.
-pub(crate) fn busy_spinner(ui: &mut egui::Ui) {
+pub fn busy_spinner(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
     let time = if motion::reduced() {
         0.0
@@ -32,12 +32,12 @@ pub(crate) fn busy_spinner(ui: &mut egui::Ui) {
 }
 
 /// 左侧激活态竖条：导航项、版本行、世界行、设置分栏与命令面板统一使用。
-pub(crate) fn active_accent_bar(painter: &egui::Painter, rect: egui::Rect) {
+pub fn active_accent_bar(painter: &egui::Painter, rect: egui::Rect) {
     painter.add(active_accent_bar_shape(rect));
 }
 
 /// 生成左侧雾蓝激活竖条图形，供弹簧滑行槽位直接复用（纯哑光，无外发光）。
-pub(crate) fn active_accent_bar_shape(rect: egui::Rect) -> egui::Shape {
+pub fn active_accent_bar_shape(rect: egui::Rect) -> egui::Shape {
     let h = (rect.height() - 14.0).clamp(12.0, 22.0);
     let bar = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 3.0, rect.center().y),
@@ -47,7 +47,7 @@ pub(crate) fn active_accent_bar_shape(rect: egui::Rect) -> egui::Shape {
 }
 
 /// 键盘快捷键小键帽（如 `Ctrl+K`、`Esc`、`Enter`）。
-pub(crate) fn kbd_badge(ui: &mut egui::Ui, text: &str) {
+pub fn kbd_badge(ui: &mut egui::Ui, text: &str) {
     let font = egui::FontId::proportional(11.0);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, t::dim());
     let w = (galley.size().x + 10.0).max(20.0);
@@ -71,7 +71,7 @@ pub(crate) fn kbd_badge(ui: &mut egui::Ui, text: &str) {
 
 /// 分段切换容器：凹陷轨道底色 + 细边，内部选中胶囊随键值门控临界阻尼弹簧丝滑滑动变形，
 /// 顶部带 1px 轻高光棱线，每个分段栏使用独立 `id_salt` 防止同页多栏互相串位。
-pub(crate) fn segmented_bar(ui: &mut egui::Ui, id_salt: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub fn segmented_bar(ui: &mut egui::Ui, id_salt: &str, add: impl FnOnce(&mut egui::Ui)) {
     let active_key = egui::Id::unique("cairn_seg_active_capture");
     egui::Frame::new()
         .fill(t::rail())
@@ -122,17 +122,12 @@ pub(crate) fn segmented_bar(ui: &mut egui::Ui, id_salt: &str, add: impl FnOnce(&
 }
 
 /// 分段控件里的一项：选中时通知 `segmented_bar` 把弹簧胶囊滑过来，可带数量徽章。
-pub(crate) fn content_tab(
-    ui: &mut egui::Ui,
-    label: &str,
-    count: usize,
-    active: bool,
-) -> egui::Response {
+pub fn content_tab(ui: &mut egui::Ui, label: &str, count: usize, active: bool) -> egui::Response {
     content_tab_toned(ui, label, count, active, None)
 }
 
 /// 带自定义数量徽章色调的分段选项（用于已安装页筛选胶囊：禁用/更新/重复状态数字更醒目）。
-pub(crate) fn content_tab_toned(
+pub fn content_tab_toned(
     ui: &mut egui::Ui,
     label: &str,
     count: usize,
@@ -214,18 +209,13 @@ pub(crate) fn content_tab_toned(
 
 /// 精巧的 1.35px 单色矢量微图标，与侧边栏线宽严格一致，用于摘要卡与总览数据条。
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MiniGlyph {
+pub enum MiniGlyph {
     World,
     Blocks,
     Shield,
 }
 
-pub(crate) fn mini_glyph(
-    painter: &egui::Painter,
-    c: egui::Pos2,
-    glyph: MiniGlyph,
-    color: egui::Color32,
-) {
+pub fn mini_glyph(painter: &egui::Painter, c: egui::Pos2, glyph: MiniGlyph, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.25, color);
     let p = |x: f32, y: f32| c + egui::vec2(x, y);
     match glyph {
@@ -253,16 +243,11 @@ pub(crate) fn mini_glyph(
 }
 
 /// 加载器的极简 1.35px 几何单色标识（用于安装页四选一卡片）。
-pub(crate) fn loader_glyph(
-    painter: &egui::Painter,
-    c: egui::Pos2,
-    kind: LoaderKind,
-    color: egui::Color32,
-) {
+pub fn loader_glyph(painter: &egui::Painter, c: egui::Pos2, kind: Loader, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.35, color);
     let p = |x: f32, y: f32| c + egui::vec2(x, y);
     match kind {
-        LoaderKind::Vanilla => {
+        Loader::Vanilla => {
             // 极简等轴立方体轮廓
             painter.add(egui::Shape::closed_line(
                 vec![
@@ -279,7 +264,7 @@ pub(crate) fn loader_glyph(
             painter.line_segment([p(5.6, -3.0), p(0.0, 0.2)], stroke);
             painter.line_segment([p(0.0, 0.2), p(0.0, 6.2)], stroke);
         }
-        LoaderKind::Fabric => {
+        Loader::Fabric => {
             // 极简编织卷轴线条
             painter.rect_stroke(
                 egui::Rect::from_center_size(c, egui::vec2(10.5, 11.5)),
@@ -291,7 +276,7 @@ pub(crate) fn loader_glyph(
             painter.line_segment([p(-2.6, 0.5), p(2.6, 0.5)], stroke);
             painter.line_segment([p(-2.6, 3.2), p(1.0, 3.2)], stroke);
         }
-        LoaderKind::NeoForge => {
+        Loader::NeoForge => {
             // 极简六角护盾 + 中心竖脊
             painter.add(egui::Shape::closed_line(
                 vec![
@@ -307,7 +292,7 @@ pub(crate) fn loader_glyph(
             painter.line_segment([p(0.0, -3.2), p(0.0, 3.2)], stroke);
             painter.line_segment([p(-2.6, -0.4), p(2.6, -0.4)], stroke);
         }
-        LoaderKind::Forge => {
+        Loader::Forge => {
             // 极简铁砧轮廓
             painter.add(egui::Shape::closed_line(
                 vec![
@@ -327,7 +312,7 @@ pub(crate) fn loader_glyph(
 }
 
 /// 带矢量小三角的紧凑雾蓝按钮（替代 Unicode `▶`，跨平台像素完全一致）。
-pub(crate) fn small_accent_play(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn small_accent_play(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::new(12.5, bold_family());
     let galley = ui
         .painter()
@@ -363,11 +348,7 @@ pub(crate) fn small_accent_play(ui: &mut egui::Ui, text: &str) -> egui::Response
 }
 
 /// 下划线式次级标签（如 Mod / 资源包 / 光影），底部雾蓝指示条由外层弹簧滑行绘制。
-pub(crate) fn underline_tab_gliding(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-) -> egui::Response {
+pub fn underline_tab_gliding(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let font = egui::FontId::new(
         13.5,
         if active {
@@ -406,7 +387,7 @@ pub(crate) fn underline_tab_gliding(
 }
 
 /// 品类与选项胶囊：自定义绘制，高度和边距统一、选中带雾蓝轻底。
-pub(crate) fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+pub fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let font = egui::FontId::new(
         13.0,
         if selected {
@@ -454,7 +435,7 @@ pub(crate) fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Respo
 
 /// 下载量用中文单位，避免卡片里塞一长串数字。
 /// 卡片上只留一小段介绍，完整描述在详情页。
-pub(crate) fn short_text(text: &str, max_chars: usize) -> String {
+pub fn short_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (index, ch) in text.chars().enumerate() {
         if index >= max_chars {
@@ -466,7 +447,7 @@ pub(crate) fn short_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn compact(count: u64) -> String {
+pub fn compact(count: u64) -> String {
     if count >= 100_000_000 {
         format!("{:.1}亿", count as f64 / 100_000_000.0)
     } else if count >= 10_000 {
@@ -476,11 +457,11 @@ pub(crate) fn compact(count: u64) -> String {
     }
 }
 
-pub(crate) fn quick_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn quick_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
     motion::secondary_sized(ui, text, true, 88.0, 30.0, 11.0)
 }
 
-pub(crate) fn action_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn action_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, t::sub());
     let (rect, response) = ui.allocate_exact_size(
@@ -504,19 +485,19 @@ pub(crate) fn action_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-pub(crate) fn status_dot(ui: &mut egui::Ui, ok: bool) {
+pub fn status_dot(ui: &mut egui::Ui, ok: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
     ui.painter()
         .circle_filled(rect.center(), 3.5, if ok { t::ok() } else { t::warn() });
 }
 
-pub(crate) fn inline_dot(ui: &mut egui::Ui) {
+pub fn inline_dot(ui: &mut egui::Ui) {
     ui.add_space(7.0);
     ui.label(egui::RichText::new("·").size(13.0).color(t::sub()));
     ui.add_space(7.0);
 }
 
-pub(crate) fn info_line(ui: &mut egui::Ui, label: &str, value: &str) {
+pub fn info_line(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(label).size(13.0).color(t::sub()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -528,12 +509,7 @@ pub(crate) fn info_line(ui: &mut egui::Ui, label: &str, value: &str) {
 /// 列表行的背景：当前项和悬停项都填 `wash`，不加色条。
 /// 列表行的背景：当前项填 `wash`；悬停时渐渐浅浅地填上，按下时再深一点，松手前就看得出点到了。
 /// 右键菜单开着时也算悬停，看得出菜单是哪一行的。不加色条。
-pub(crate) fn list_row_fill(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    active: bool,
-    response: &egui::Response,
-) {
+pub fn list_row_fill(ui: &egui::Ui, rect: egui::Rect, active: bool, response: &egui::Response) {
     let hovered = response.hovered() || response.context_menu_opened();
     let hover = motion::hover_amount(ui, response.id.with("row_hover"), hovered);
     let fill = if response.is_pointer_button_down_on() {
@@ -548,7 +524,7 @@ pub(crate) fn list_row_fill(
     ui.painter().rect_filled(rect, motion::R, fill);
 }
 
-pub(crate) fn card() -> egui::Frame {
+pub fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(t::surface())
         .stroke(egui::Stroke::new(1.0, t::hairline()))
@@ -557,13 +533,13 @@ pub(crate) fn card() -> egui::Frame {
 }
 
 /// 加载骨架：不伪装成真实内容，只给一个稳定的占位高度。
-pub(crate) fn skeleton_line(ui: &mut egui::Ui, height: f32) {
+pub fn skeleton_line(ui: &mut egui::Ui, height: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     ui.painter().rect_filled(rect, height / 2.0, t::wash());
 }
 
-pub(crate) fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, t::sub());
     let (rect, response) = ui.allocate_exact_size(
@@ -587,7 +563,7 @@ pub(crate) fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-pub(crate) fn open_folder(path: &std::path::Path) {
+pub fn open_folder(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
     #[cfg(target_os = "macos")]
@@ -597,7 +573,7 @@ pub(crate) fn open_folder(path: &std::path::Path) {
 }
 
 /// 在文件管理器里打开所在目录并选中这个文件；做不到时退回打开目录。
-pub(crate) fn reveal_file(path: &std::path::Path) {
+pub fn reveal_file(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
         let mut arg = std::ffi::OsString::from("/select,");
@@ -636,7 +612,7 @@ pub(crate) fn reveal_file(path: &std::path::Path) {
 
 /// 文件 URI 里的路径要百分号编码：中文目录名和空格都很常见。
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn percent_path(path: &std::path::Path) -> String {
+pub fn percent_path(path: &std::path::Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut out = String::new();
     for &byte in path.as_os_str().as_bytes() {
@@ -649,7 +625,7 @@ pub(crate) fn percent_path(path: &std::path::Path) -> String {
     out
 }
 
-pub(crate) fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let size = bytes as f64;
     if size >= KIB * KIB * KIB {
@@ -663,7 +639,7 @@ pub(crate) fn human_size(bytes: u64) -> String {
     }
 }
 
-pub(crate) fn human_age(modified: u64) -> String {
+pub fn human_age(modified: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -677,11 +653,11 @@ pub(crate) fn human_age(modified: u64) -> String {
     }
 }
 
-pub(crate) fn escape_pressed(ctx: &egui::Context) -> bool {
+pub fn escape_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|input| input.key_pressed(egui::Key::Escape))
 }
 
-pub(crate) fn progress_detail(p: &Progress) -> String {
+pub fn progress_detail(p: &Progress) -> String {
     if p.bytes_total > 0 {
         format!("{} / {}", bytes(p.bytes_done), bytes(p.bytes_total))
     } else if p.files_total > 0 {
@@ -691,7 +667,7 @@ pub(crate) fn progress_detail(p: &Progress) -> String {
     }
 }
 
-pub(crate) fn bytes(n: u64) -> String {
+pub fn bytes(n: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
@@ -707,11 +683,11 @@ pub(crate) fn bytes(n: u64) -> String {
     }
 }
 
-pub(crate) fn primary_wide(ui: &mut egui::Ui, text: &str, enabled: bool, width: f32) -> bool {
+pub fn primary_wide(ui: &mut egui::Ui, text: &str, enabled: bool, width: f32) -> bool {
     motion::primary_sized(ui, text, enabled, width, 40.0, 13.5)
 }
 
-pub(crate) fn accent_outline(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn accent_outline(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::new(13.0, bold_family());
     let galley = ui
         .painter()
@@ -744,12 +720,7 @@ pub(crate) fn accent_outline(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-pub(crate) fn text_field(
-    ui: &mut egui::Ui,
-    text: &mut String,
-    hint: &str,
-    width: f32,
-) -> egui::Response {
+pub fn text_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
     let response = ui.add(
         egui::TextEdit::singleline(text)
             .hint_text(hint)
@@ -775,12 +746,7 @@ pub(crate) fn text_field(
 }
 
 /// 按宽度从中间省略：路径的开头（盘符、用户目录）和结尾（具体是哪个版本）都留着。
-pub(crate) fn elide_middle(
-    ui: &egui::Ui,
-    text: &str,
-    font: &egui::FontId,
-    max_width: f32,
-) -> String {
+pub fn elide_middle(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
     let width = |s: &str| {
         ui.fonts_mut(|f| {
             f.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE)
@@ -819,12 +785,12 @@ pub(crate) fn elide_middle(
 
 /// 「标签 · 路径 · 打开」一行：标签和按钮宽度固定，路径占剩下的地方，太长从中间省略；
 /// 悬停看全路径，点一下复制。返回「打开」是否被点了。
-pub(crate) fn path_row(ui: &mut egui::Ui, label: &str, path: &std::path::Path) -> bool {
+pub fn path_row(ui: &mut egui::Ui, label: &str, path: &std::path::Path) -> bool {
     path_row_with(ui, label, path, None).0
 }
 
 /// 和 `path_row` 一样，最右边多一个按钮。返回（点了打开，点了这个按钮）。
-pub(crate) fn path_row_with(
+pub fn path_row_with(
     ui: &mut egui::Ui,
     label: &str,
     path: &std::path::Path,
@@ -895,7 +861,7 @@ pub(crate) fn path_row_with(
 }
 
 /// 搜索框：左边放大镜（聚焦变雾蓝），自带聚焦高亮边，有内容时右边一个清除按钮。
-pub(crate) fn search_field(
+pub fn search_field(
     ui: &mut egui::Ui,
     text: &mut String,
     hint: &str,
@@ -963,7 +929,7 @@ pub(crate) fn search_field(
     response
 }
 
-pub(crate) fn loader_label(name: &str) -> String {
+pub fn loader_label(name: &str) -> String {
     match name.to_lowercase().as_str() {
         "fabric" => "Fabric".into(),
         "neoforge" => "NeoForge".into(),
@@ -975,7 +941,7 @@ pub(crate) fn loader_label(name: &str) -> String {
 
 /// Exact-size pill for toolbars and modal corners. Unlike `tag_fill` it
 /// refuses to stretch to the height of the surrounding row.
-pub(crate) fn tag_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill: egui::Color32) {
+pub fn tag_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill: egui::Color32) {
     let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
     let (rect, _) = ui.allocate_exact_size(
@@ -1002,11 +968,11 @@ pub(crate) fn tag_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill
     );
 }
 
-pub(crate) fn tag(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+pub fn tag(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     tag_fill(ui, text, color, t::wash());
 }
 
-pub(crate) fn tag_fill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill: egui::Color32) {
+pub fn tag_fill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill: egui::Color32) {
     egui::Frame::new()
         .fill(fill)
         .corner_radius(motion::R)
@@ -1016,7 +982,7 @@ pub(crate) fn tag_fill(ui: &mut egui::Ui, text: &str, color: egui::Color32, fill
         });
 }
 
-pub(crate) fn small_accent(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn small_accent(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::new(12.5, bold_family());
     let galley = ui
         .painter()
@@ -1044,7 +1010,7 @@ pub(crate) fn small_accent(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-pub(crate) fn tiny_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::proportional(12.5);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, t::sub());
     let (rect, response) = ui.allocate_exact_size(
@@ -1071,7 +1037,7 @@ pub(crate) fn tiny_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-pub(crate) fn danger_tiny(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn danger_tiny(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::new(12.5, bold_family());
     let galley = ui
         .painter()
@@ -1100,12 +1066,7 @@ pub(crate) fn danger_tiny(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// 危险操作的确认按钮：`danger` 色的字和细边，淡淡的底。只在二次确认时出现。
-pub(crate) fn danger_button(
-    ui: &mut egui::Ui,
-    text: &str,
-    width: f32,
-    height: f32,
-) -> egui::Response {
+pub fn danger_button(ui: &mut egui::Ui, text: &str, width: f32, height: f32) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height.max(24.0)), egui::Sense::click());
     let hover = motion::hover_amount(ui, response.id.with("hover"), response.hovered());
@@ -1132,7 +1093,7 @@ pub(crate) fn danger_button(
 }
 
 /// 统一的浮层弹窗框架：`R_MODAL` 圆角 + 柔和投影 + 细边。
-pub(crate) fn elevated_modal_frame() -> egui::Frame {
+pub fn elevated_modal_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(t::surface())
         .stroke(egui::Stroke::new(1.0, t::hairline()))
@@ -1143,7 +1104,7 @@ pub(crate) fn elevated_modal_frame() -> egui::Frame {
 
 /// 弹窗的外框：带丝滑开合动效、遮罩、`surface` 底、细边与柔和投影。返回（内容的返回值，点了遮罩或按了 Esc）。
 /// 新弹窗都用它，外观和关闭方式就一致了；别忘了把开关加进 `App::modal_open`。
-pub(crate) fn dialog<R>(
+pub fn dialog<R>(
     ctx: &egui::Context,
     id: &str,
     width: f32,
@@ -1164,7 +1125,7 @@ pub(crate) fn dialog<R>(
 }
 
 /// 弹窗的标题和下面一行说明。
-pub(crate) fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+pub fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(
         egui::RichText::new(title)
             .size(24.0)
@@ -1176,6 +1137,251 @@ pub(crate) fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     }
 }
 
-pub(crate) fn short_date(text: &str) -> String {
+pub fn short_date(text: &str) -> String {
     text.get(..10).unwrap_or(text).to_string()
+}
+
+pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 19.0), egui::Sense::click());
+    let value = motion::spring(
+        ui.ctx(),
+        response.id.with("cairn_toggle_spring"),
+        if on { 1.0 } else { 0.0 },
+        420.0,
+        36.0,
+    )
+    .clamp(0.0, 1.0);
+    let track = motion::mix(t::wash(), t::accent(), value);
+    let border = motion::mix(t::control(), t::accent(), value);
+    ui.painter().rect(
+        rect,
+        9.5,
+        track,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let thumb_color = motion::mix(t::sub(), t::on_accent(), value);
+    ui.painter().circle_filled(
+        egui::pos2(
+            egui::lerp((rect.left() + 9.5)..=(rect.right() - 9.5), value),
+            rect.center().y,
+        ),
+        6.2,
+        thumb_color,
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(if on {
+        "已启用 · 点击禁用"
+    } else {
+        "已禁用 · 点击启用"
+    })
+}
+
+/// 设置里的一块：`bg` 底、细边、`R_CARD` 圆角，顶部 1px 轻棱线，占满这一栏的宽度。
+pub fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let resp = egui::Frame::new()
+        .fill(t::bg())
+        .stroke(egui::Stroke::new(1.0, t::hairline()))
+        .corner_radius(motion::R_CARD)
+        .inner_margin(egui::Margin::symmetric(15, 13))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        })
+        .response;
+    motion::rim_top(ui.painter(), resp.rect, motion::R_CARD);
+}
+
+/// 一行开关：左边开关和名字，右边一句说明。整行都能点；返回是否点了。
+pub fn toggle_row(ui: &mut egui::Ui, label: &str, hint: &str, on: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        clicked |= toggle_switch(ui, on).clicked();
+        clicked |= ui
+            .add(
+                egui::Label::new(egui::RichText::new(label).size(13.0).color(if on {
+                    t::ink()
+                } else {
+                    t::sub()
+                }))
+                .sense(egui::Sense::click()),
+            )
+            .clicked();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(hint).size(13.0).color(t::dim())).truncate(),
+            );
+        });
+    });
+    clicked
+}
+
+pub fn field_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(t::surface())
+        .stroke(egui::Stroke::new(1.0, t::control()))
+        .corner_radius(motion::R)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+}
+
+/// 三块叠放的哑光石堆图形：Cairn（路标石堆）的几何品牌标记。
+pub fn cairn_mark(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let cx = rect.center().x;
+    let bottom = rect.bottom() - 1.5;
+    let s = size / 20.0;
+    let painter = ui.painter();
+    // 底层宽石
+    painter.rect_filled(
+        egui::Rect::from_center_size(
+            egui::pos2(cx, bottom - 2.6 * s),
+            egui::vec2(16.0 * s, 4.4 * s),
+        ),
+        2.2 * s,
+        t::dim(),
+    );
+    // 中层石
+    painter.rect_filled(
+        egui::Rect::from_center_size(
+            egui::pos2(cx, bottom - 8.2 * s),
+            egui::vec2(11.4 * s, 4.0 * s),
+        ),
+        2.0 * s,
+        t::sub(),
+    );
+    // 顶层雾蓝路标石
+    painter.rect_filled(
+        egui::Rect::from_center_size(
+            egui::pos2(cx, bottom - 13.4 * s),
+            egui::vec2(6.6 * s, 3.6 * s),
+        ),
+        1.8 * s,
+        t::accent(),
+    );
+}
+
+/// 侧栏与设置分栏共用的行分配：`draw_active_bg = false` 时由外层弹簧统一绘制滑行背景与色条。
+pub fn nav_row_styled(
+    ui: &mut egui::Ui,
+    height: f32,
+    active: bool,
+    enabled: bool,
+    draw_active_bg: bool,
+) -> (egui::Rect, egui::Response, egui::Color32) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hover = motion::hover_amount(ui, response.id.with("hover"), enabled && response.hovered());
+    if active {
+        if draw_active_bg {
+            ui.painter().rect_filled(rect, motion::R, t::wash());
+            active_accent_bar(ui.painter(), rect);
+        }
+    } else if hover > 0.0 {
+        ui.painter()
+            .rect_filled(rect, motion::R, t::tint(t::wash(), 0.72 * hover));
+    }
+    let color = if !enabled {
+        t::dim()
+    } else if active {
+        t::ink()
+    } else {
+        motion::mix(t::sub(), t::ink(), hover)
+    };
+    (rect, response, color)
+}
+
+/// 侧边栏的一级入口：宽窗口带文字，窄窗口只有图标。
+pub fn nav_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    active: bool,
+    enabled: bool,
+) -> (egui::Rect, egui::Response, egui::Color32) {
+    nav_row_styled(ui, height, active, enabled, true)
+}
+
+/// 侧栏底部的进度卡：下载、安装在后台进行时显示。宽侧栏两行（在做什么 · 百分比，剩余时间），
+/// 下面一条细进度条；窄侧栏只有百分比和进度条。
+pub fn task_card_widget(
+    ui: &mut egui::Ui,
+    verb: &str,
+    fraction: Option<f32>,
+    detail: &str,
+    wide: bool,
+) -> egui::Response {
+    let height = if wide { 54.0 } else { 36.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let hover = motion::hover_amount(ui, response.id.with("hover"), response.hovered());
+    ui.painter().rect_filled(
+        rect,
+        motion::R,
+        motion::mix(t::tint(t::wash(), 0.6), t::wash(), hover),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let inner = rect.shrink2(egui::vec2(if wide { 12.0 } else { 6.0 }, 8.0));
+    let percent = fraction.map(|f| format!("{:.0}%", f * 100.0));
+    let painter = ui.painter();
+    if wide {
+        painter.text(
+            inner.left_top(),
+            egui::Align2::LEFT_TOP,
+            verb,
+            egui::FontId::proportional(13.0),
+            t::ink(),
+        );
+        if let Some(percent) = &percent {
+            painter.text(
+                inner.right_top(),
+                egui::Align2::RIGHT_TOP,
+                percent,
+                egui::FontId::proportional(13.0),
+                t::ink(),
+            );
+        }
+        let detail = elide_middle(ui, detail, &egui::FontId::proportional(12.0), inner.width());
+        ui.painter().text(
+            inner.left_top() + egui::vec2(0.0, 18.0),
+            egui::Align2::LEFT_TOP,
+            detail,
+            egui::FontId::proportional(12.0),
+            t::sub(),
+        );
+    } else {
+        painter.text(
+            egui::pos2(inner.center().x, inner.top()),
+            egui::Align2::CENTER_TOP,
+            percent.as_deref().unwrap_or("…"),
+            egui::FontId::proportional(12.0),
+            t::ink(),
+        );
+    }
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(inner.left(), inner.bottom() - 3.0),
+        inner.right_bottom(),
+    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+    motion::progress_bar(
+        &mut child,
+        fraction.unwrap_or(0.0),
+        fraction.is_none(),
+        ui.input(|i| i.time),
+    );
+    if fraction.is_none() && !motion::reduced() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    response
 }

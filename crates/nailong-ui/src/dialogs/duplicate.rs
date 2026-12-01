@@ -123,7 +123,7 @@ impl App {
                 !working,
                 egui::TextEdit::singleline(&mut dup.name)
                     .desired_width(ui.available_width())
-                    .frame(crate::dialogs::add_account::field_frame()),
+                    .frame(field_frame()),
             );
             if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 start = true;
@@ -134,7 +134,7 @@ impl App {
             ui.add_space(10.0);
             if dup.world_count > 0 {
                 let label = format!("带上 {} 个世界", dup.world_count);
-                if crate::dialogs::settings::toggle_row(
+                if toggle_row(
                     ui,
                     &label,
                     if dup.worlds {

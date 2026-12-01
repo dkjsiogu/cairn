@@ -23,6 +23,7 @@ pub mod region;
 pub mod rollback;
 pub mod runtime;
 pub mod saves;
+pub mod server;
 pub mod shots;
 pub mod snapshots;
 pub mod tuning;

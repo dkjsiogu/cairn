@@ -8,7 +8,7 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 
 [简体中文](README.md) | **English**
 
-> Current version: **0.48.3** (preview) · [Changelog](CHANGELOG.md)
+> Current version: **0.49.0** (preview) · [Changelog](CHANGELOG.md)
 
 ## Why Cairn
 
@@ -67,12 +67,27 @@ The Content page unifies **Installed** and **Discover** for mods, resource packs
 - **Screenshots**: dedicated gallery by overview, time, place and person with search; in-game screenshots embed metadata in a PNG `iTXt` chunk (lossless, optional); viewer supports zoom, copy, set world icon and trash.
 - **Automatic updates**: background verified download + swap-on-exit on Windows; signed apt repository and background upgrade service on Linux.
 
+## Server edition
+
+`cairn-server` is a separate program for running servers. It does not depend on the launcher.
+
+- **Drag it in**: server folders are adopted in place; client folders and modpacks are converted, client-only mods are disabled, and a trial boot checks the result.
+- **Everything in one window**: console, players, mods, `server.properties` form, all mod configs with history.
+- **Rollback**: live snapshots; restore a few chunks, one player, or the whole world.
+- **Closing the window keeps the server running**: a background process watches it and can restart it after a crash; on Linux it saves before shutdown.
+
+Vanilla, Fabric, Forge and NeoForge. The interface is in Chinese.
+
+> Beta. Tested on Linux; not yet tested on real Windows machines or with many players online. Back up your server first and report problems in [Issues](https://github.com/dkjsiogu/cairn/issues).
+
 ## Download
 
 | Platform | File | Size | Requirements |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | ~9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.48.3_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.48.3_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.49.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.49.0_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Server edition · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | ~9 MB | Windows 10/11, untested on real machines |
+| Server edition · Linux x64 (deb) | [cairn-server_0.49.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.49.0_amd64.deb) | ~3.8 MB | Same as above |
 
 Checksums: [SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS) (Cairn can download Mojang's Java runtime automatically if none is installed).
 
@@ -95,7 +110,7 @@ sudo apt update && sudo apt install cairn
 Or install the `.deb` directly (adds the same apt source and replaces `nailong`):
 
 ```bash
-sudo apt install ./cairn_0.48.3_amd64.deb
+sudo apt install ./cairn_0.49.0_amd64.deb
 ```
 
 Default data lives in `~/.local/share/cairn/.minecraft` (override with `--root` or in Settings). To disable system background upgrades: `sudo rm /etc/apt/apt.conf.d/52cairn-auto-update`. Uninstall: `sudo apt remove cairn`.
@@ -113,7 +128,7 @@ sudo apt install build-essential pkg-config \
   libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev \
   libxkbcommon-dev libxkbcommon-x11-dev
 
-cargo build --release -p nailong-ui -p nailong-cli
+cargo build --release -p nailong-ui -p nailong-server -p nailong-cli
 # Build Linux deb: ./scripts/build-deb.sh
 ```
 
@@ -143,7 +158,9 @@ cairn-cli bench
 crates/
   nailong-core/   manifests, downloads/mirrors, Java & JVM tuning, launch, modpacks, content, rollback, chunk snapshots
   nailong-cli/    command line
-  nailong-ui/     egui desktop UI
+  nailong-kit/    theme, motion and widgets shared by both GUIs
+  nailong-ui/     launcher UI (egui)
+  nailong-server/ server edition
 packaging/        Linux deb/apt/polkit/desktop/icons and Windows icon
 scripts/          deb and apt repository build scripts
 docs/

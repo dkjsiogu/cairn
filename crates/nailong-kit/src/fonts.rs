@@ -3,21 +3,21 @@
 use crate::prelude::*;
 
 /// 中文正文与粗体分成两个字体族；`RichText::family(bold_family())` 才是真粗体。
-pub(crate) fn bold_family() -> egui::FontFamily {
+pub fn bold_family() -> egui::FontFamily {
     egui::FontFamily::Name("bold".into())
 }
 
 /// 页面标题用常规字重，层级靠字号表达。
-pub(crate) fn display_family() -> egui::FontFamily {
+pub fn display_family() -> egui::FontFamily {
     egui::FontFamily::Proportional
 }
 
 /// 启动台版本号这类大字用的细体。只有拉丁字符有细体，中文回退到常规字重。
-pub(crate) fn light_family() -> egui::FontFamily {
+pub fn light_family() -> egui::FontFamily {
     egui::FontFamily::Name("light".into())
 }
 
-pub(crate) fn install_fonts(ctx: &egui::Context) {
+pub fn install_fonts(ctx: &egui::Context) {
     // 中文用系统字体，不内置。Noto 的 ttc 里第 2 个字形集才是简体。
     const REGULAR: [(&str, u32); 6] = [
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
@@ -84,7 +84,7 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
 }
 
 /// 窗口和任务栏图标：和 exe、deb 用同一张图。
-pub(crate) fn app_icon() -> egui::IconData {
+pub fn app_icon() -> egui::IconData {
     const PNG: &[u8] =
         include_bytes!("../../../packaging/linux/icons/io.github.dkjsiogu.cairn-256.png");
     match image::load_from_memory(PNG) {

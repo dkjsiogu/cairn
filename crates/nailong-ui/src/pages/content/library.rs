@@ -759,44 +759,6 @@ impl App {
     }
 }
 
-pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 19.0), egui::Sense::click());
-    let value = motion::spring(
-        ui.ctx(),
-        response.id.with("cairn_toggle_spring"),
-        if on { 1.0 } else { 0.0 },
-        420.0,
-        36.0,
-    )
-    .clamp(0.0, 1.0);
-    let track = motion::mix(t::wash(), t::accent(), value);
-    let border = motion::mix(t::control(), t::accent(), value);
-    ui.painter().rect(
-        rect,
-        9.5,
-        track,
-        egui::Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    let thumb_color = motion::mix(t::sub(), t::on_accent(), value);
-    ui.painter().circle_filled(
-        egui::pos2(
-            egui::lerp((rect.left() + 9.5)..=(rect.right() - 9.5), value),
-            rect.center().y,
-        ),
-        6.2,
-        thumb_color,
-    );
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response.on_hover_text(if on {
-        "已启用 · 点击禁用"
-    } else {
-        "已禁用 · 点击启用"
-    })
-}
-
 #[derive(Default)]
 pub(crate) struct RowAction {
     pub(crate) toggle: Option<bool>,

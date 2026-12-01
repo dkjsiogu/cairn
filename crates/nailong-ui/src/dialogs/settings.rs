@@ -449,7 +449,7 @@ impl App {
                             for tab in SettingsTab::ALL {
                                 let active = self.settings_tab == tab;
                                 let (rect, response, color) =
-                                    crate::pages::nav_row_styled(ui, 34.0, active, true, false);
+                                    nav_row_styled(ui, 34.0, active, true, false);
                                 if active {
                                     active_tab_rect = Some(rect);
                                 }
@@ -966,45 +966,6 @@ impl SettingsTab {
             Self::About => "版本、日志、快捷键",
         }
     }
-}
-
-/// 设置里的一块：`bg` 底、细边、`R_CARD` 圆角，顶部 1px 轻棱线，占满这一栏的宽度。
-pub(crate) fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let resp = egui::Frame::new()
-        .fill(t::bg())
-        .stroke(egui::Stroke::new(1.0, t::hairline()))
-        .corner_radius(motion::R_CARD)
-        .inner_margin(egui::Margin::symmetric(15, 13))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        })
-        .response;
-    motion::rim_top(ui.painter(), resp.rect, motion::R_CARD);
-}
-
-/// 一行开关：左边开关和名字，右边一句说明。整行都能点；返回是否点了。
-pub(crate) fn toggle_row(ui: &mut egui::Ui, label: &str, hint: &str, on: bool) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        clicked |= toggle_switch(ui, on).clicked();
-        clicked |= ui
-            .add(
-                egui::Label::new(egui::RichText::new(label).size(13.0).color(if on {
-                    t::ink()
-                } else {
-                    t::sub()
-                }))
-                .sense(egui::Sense::click()),
-            )
-            .clicked();
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(egui::RichText::new(hint).size(13.0).color(t::dim())).truncate(),
-            );
-        });
-    });
-    clicked
 }
 
 /// 两种下载源。镜像只是后备或加速，文件照样按官方给的校验值核对。

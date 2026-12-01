@@ -48,17 +48,19 @@ jobs:
           key: release-linux-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build .deb
-        run: ./scripts/build-deb.sh
+        run: |
+          ./scripts/build-deb.sh
+          ./scripts/build-server-deb.sh
 
       - name: Show package
         run: |
-          ls -lh dist/cairn_*.deb
-          dpkg-deb --info dist/cairn_*.deb | sed -n '1,18p'
+          ls -lh dist/*.deb
+          for deb in dist/*.deb; do dpkg-deb --info "$deb" | sed -n '1,18p'; done
 
       - uses: actions/upload-artifact@v4
         with:
           name: cairn-linux-deb
-          path: dist/cairn_*.deb
+          path: dist/*.deb
           if-no-files-found: error
           retention-days: 7
 
@@ -82,23 +84,26 @@ jobs:
           key: release-windows-static-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build GUI
-        run: cargo build --release -p nailong-ui --bin cairn
+        run: cargo build --release -p nailong-ui -p nailong-server --bin cairn --bin cairn-server
 
-      - name: Stage single exe
+      - name: Stage exes
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/cairn.exe dist/cairn.exe
-          $info = (Get-Item dist/cairn.exe).VersionInfo
-          $info | Format-List ProductName,FileDescription,FileVersion,OriginalFilename
-          # 图标和版本信息由 crates/nailong-ui/build.rs 写进 exe；没写进去就别发版。
-          if ($info.ProductName -ne "Cairn") { throw "exe 里没有版本信息资源" }
+          Copy-Item target/release/cairn-server.exe dist/cairn-server.exe
+          # 图标和版本信息由各自的 build.rs 写进 exe；没写进去就别发版。
+          foreach ($pair in @(@("cairn.exe", "Cairn"), @("cairn-server.exe", "Cairn 服务器版"))) {
+            $info = (Get-Item "dist/$($pair[0])").VersionInfo
+            $info | Format-List ProductName,FileDescription,FileVersion,OriginalFilename
+            if ($info.ProductName -ne $pair[1]) { throw "$($pair[0]) 里没有版本信息资源" }
+          }
 
       - uses: actions/upload-artifact@v4
         id: upload
         with:
           name: cairn-windows-exe
-          path: dist/cairn.exe
+          path: dist/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -125,7 +130,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cairn-windows-exe-signed
-          path: signed/cairn.exe
+          path: signed/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -159,14 +164,13 @@ jobs:
         run: |
           mkdir -p release
           cp artifacts/cairn-linux-deb/*.deb release/
-          if [ -f artifacts/cairn-windows-exe-signed/cairn.exe ]; then
+          cp artifacts/cairn-windows-exe/*.exe release/
+          if [ -d artifacts/cairn-windows-exe-signed ]; then
             echo "使用已签名的 exe"
-            cp artifacts/cairn-windows-exe-signed/cairn.exe release/
-          else
-            cp artifacts/cairn-windows-exe/cairn.exe release/
+            cp artifacts/cairn-windows-exe-signed/*.exe release/
           fi
           cd release
-          sha256sum cairn.exe ./*.deb > SHA256SUMS
+          sha256sum ./*.exe ./*.deb | sed 's| \./| |' > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create or update GitHub release
