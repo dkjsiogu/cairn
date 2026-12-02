@@ -14,13 +14,13 @@ impl App {
         };
         let p = &activity.progress;
         let bench = matches!(self.busy, Some(Task::Bench));
-        let verb = match self.busy {
+        let verb = activity.verb.unwrap_or(match self.busy {
             Some(Task::Mods) => "正在下载内容",
             Some(Task::Export) => "正在导出整合包",
             Some(Task::Bench) => "正在测试",
             Some(Task::Java) => "正在下载 Java",
             _ => "正在安装",
-        };
+        });
         let compact_h = ui.ctx().content_rect().height() < 680.0;
         let width = (ui.available_width() - 48.0).clamp(360.0, 640.0);
         let pad = ((ui.available_width() - width) / 2.0).max(24.0);

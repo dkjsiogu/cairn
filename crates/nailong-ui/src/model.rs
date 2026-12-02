@@ -94,6 +94,8 @@ pub(crate) struct Row {
     pub(crate) game_dir: PathBuf,
     /// 整合包的名字；不是整合包时为 None。
     pub(crate) pack: Option<String>,
+    /// 整合包自己的版本号，0.50 以前导入的没有。
+    pub(crate) pack_version: Option<String>,
     pub(crate) health: health::Health,
 }
 
@@ -413,13 +415,13 @@ pub(crate) fn preferred_forge(cat: &catalog::Catalog, mc: &str) -> String {
 pub(crate) fn version_info(
     root: &Root,
     name: &str,
-) -> (String, LoaderKind, Option<String>, Option<String>) {
+) -> (String, LoaderKind, Option<String>, Option<versions::Pack>) {
     match versions::meta(root, name) {
         Some(meta) => (
             meta.mc,
             LoaderKind::from_core(meta.loader),
             meta.loader_version,
-            meta.pack.map(|pack| pack.name),
+            meta.pack,
         ),
         None => {
             let (mc, loader, version) = versions::detect(root, name);

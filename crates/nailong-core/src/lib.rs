@@ -16,6 +16,7 @@ pub mod launchcfg;
 pub mod learned;
 pub mod manifest;
 pub mod mods;
+pub mod packlock;
 pub mod paths;
 pub mod played;
 pub mod progress;
@@ -28,6 +29,7 @@ pub mod shots;
 pub mod snapshots;
 pub mod tuning;
 pub mod update;
+pub mod upgrade;
 pub mod versions;
 pub mod yggdrasil;
 

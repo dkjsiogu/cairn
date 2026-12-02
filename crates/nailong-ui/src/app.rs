@@ -80,6 +80,7 @@ impl App {
                 repair_target: None,
             },
             export: Default::default(),
+            pack_upgrade: Default::default(),
             data_dir: Default::default(),
             rollback: RollbackState {
                 open: false,
@@ -400,6 +401,7 @@ impl App {
                             bytes: 48_000_000,
                             files: Vec::new(),
                             extra_files: Vec::new(),
+                            extra_roots: Vec::new(),
                         };
                         app.play.recovery = Some(crate::play::Recovery {
                             row_id: row.id.clone(),
@@ -440,6 +442,36 @@ impl App {
                     }
                 }
                 "notice" => app.notice = Some("已把「1.20.1 Fabric」移到回收站".into()),
+                // 用真的整合包：NAILONG_DEBUG_PACK 是新版本的包，NAILONG_DEBUG_OLD_PACK 可选。
+                "pack-upgrade" | "pack-upgrade-open" => {
+                    app.page = Page::Versions;
+                    if let (Some(row), Some(pack)) = (&row, std::env::var_os("NAILONG_DEBUG_PACK"))
+                    {
+                        let old = std::env::var_os("NAILONG_DEBUG_OLD_PACK").map(PathBuf::from);
+                        match nailong_core::upgrade::prepare(
+                            &app.root,
+                            &row.id,
+                            std::path::Path::new(&pack),
+                            old.as_deref(),
+                            &app.prefs.source,
+                            &nailong_core::progress::noop(),
+                        ) {
+                            Ok(plan) => {
+                                app.open_pack_plan(Box::new(plan));
+                                if screen == "pack-upgrade-open" {
+                                    app.pack_upgrade.debug_open_all();
+                                }
+                            }
+                            Err(e) => app.error = Some(e.to_string()),
+                        }
+                    }
+                }
+                "pack-ask" => {
+                    app.page = Page::Versions;
+                    if let Some(pack) = std::env::var_os("NAILONG_DEBUG_PACK") {
+                        app.ask_pack_upgrade(std::path::Path::new(&pack));
+                    }
+                }
                 "progress" | "progress-bg" => {
                     app.busy = Some(Task::Install);
                     let mut activity = Activity::new("1.21.1 · NeoForge 21.1.264", "读取版本信息")
@@ -630,6 +662,8 @@ impl App {
             || self.bench_confirm
             || self.update.open
             || self.export.open
+            || self.pack_upgrade.plan.is_some()
+            || self.pack_upgrade.ask.is_some()
             || self.data_dir.open
             || self.palette.is_some()
             || self.duplicate.is_some()
@@ -748,6 +782,8 @@ impl App {
         let mut rows = Vec::new();
         for name in versions::names(&self.root) {
             let (mc, loader, loader_version, pack) = version_info(&self.root, &name);
+            let pack_version = pack.as_ref().and_then(|p| p.version.clone());
+            let pack = pack.map(|p| p.name);
             let label = match (&pack, &loader_version) {
                 (Some(pack), _) => format!("{pack} · 整合包"),
                 (None, Some(version)) => format!("{mc} · {} {version}", loader.name()),
@@ -762,6 +798,7 @@ impl App {
                 loader_version,
                 game_dir: versions::game_dir(&self.root, &name),
                 pack,
+                pack_version,
                 health: health::inspect(&self.root, &name),
             });
         }
@@ -1077,6 +1114,8 @@ pub(crate) struct App {
     pub(crate) rollback: RollbackState,
     /// 导出整合包的弹窗。
     pub(crate) export: crate::dialogs::export::ExportState,
+    /// 升级整合包：确认窗口，和拖进同一个包时的那一问。
+    pub(crate) pack_upgrade: PackUpgradeState,
     /// 换数据目录的弹窗。
     pub(crate) data_dir: crate::dialogs::datadir::DataDirState,
     /// 启动器自己的更新：检查结果、更新弹窗和下载进度。
@@ -1248,6 +1287,8 @@ impl eframe::App for App {
         self.launch_overlay(&ctx);
         self.update_overlay(&ctx);
         self.export_overlay(&ctx);
+        self.pack_ask_overlay(&ctx);
+        self.pack_upgrade_overlay(&ctx);
         self.data_dir_overlay(&ctx);
         self.duplicate_overlay(&ctx);
         self.chunk_rollback_overlay(&ctx);
@@ -1279,6 +1320,10 @@ impl eframe::App for App {
     /// 还在运行的游戏不受影响，照常玩。
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_ui_config();
+        // 升级整合包的确认窗口还开着：装好的新包是临时的，删掉。
+        if let Some(plan) = self.pack_upgrade.plan.take() {
+            plan.discard();
+        }
         let _ = nailong_core::update::apply_staged(&self.root.cache(), false);
     }
 }

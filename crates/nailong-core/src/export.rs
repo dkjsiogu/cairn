@@ -167,6 +167,7 @@ fn skipped(name: &str, version_name: &str) -> bool {
         || name.ends_with(".log")
         || name.starts_with("hs_err_pid")
         || name.ends_with(".tmp")
+        || name.contains(".tmp-")
         || name == ".DS_Store"
         || name == "Thumbs.db"
 }

@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-> 当前版本：**0.49.1**（预览版） · [完整更新日志](CHANGELOG.md)
+> 当前版本：**0.50.0**（预览版） · [完整更新日志](CHANGELOG.md)
 
 ## 为什么是 Cairn
 
@@ -61,6 +61,8 @@
 | HMCL | `modpack.json` + `minecraft/pack.json` | 内嵌 manifest 转实例 |
 | ATLauncher | `instance.json` | 内嵌 manifest 转实例 |
 
+整合包出了新版本，拖进来就能升级：存档、设置和你加的 Mod 留着，配置按项合并，拿不准的列出来让你选；Minecraft 版本变了时另装一份。升级前自动留恢复点和世界快照。
+
 内容页合并「已安装 / 发现」，锁定目标版本的 MC 版本与加载器，支持 Mod / 资源包 / 光影统一检索（Modrinth + CurseForge 真实品类树）、自动解析 `required` / `optional` / `incompatible` 前置、本地文件批量拖入、状态筛选、重复检测与带确认清单的一键更新。
 
 ### 账户、截图与自动更新
@@ -87,9 +89,9 @@
 | 平台 | 文件 | 大小 | 要求 |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | 约 9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.49.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.49.1_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.50.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.0_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
 | 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 9 MB | Windows 10/11，未实机测试 |
-| 服务器版 · Linux x64 (deb) | [cairn-server_0.49.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.49.1_amd64.deb) | 约 3.8 MB | 同上 |
+| 服务器版 · Linux x64 (deb) | [cairn-server_0.50.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.0_amd64.deb) | 约 3.8 MB | 同上 |
 
 校验值：[SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS)（缺少 Java 时启动器可自动下载官方运行时）。
 
@@ -112,7 +114,7 @@ sudo apt update && sudo apt install cairn
 或直接安装 `.deb`（会自动添加上述 apt 源，并替换旧的 `nailong` 包）：
 
 ```bash
-sudo apt install ./cairn_0.49.1_amd64.deb
+sudo apt install ./cairn_0.50.0_amd64.deb
 ```
 
 服务器版加好源后 `sudo apt install cairn-server`，或直接装 `cairn-server_*.deb`（单独装 deb 不会自动加源）。
@@ -143,6 +145,7 @@ cairn-cli --root /path/to/.minecraft list
 cairn-cli --root /path/to/.minecraft java-install 21
 cairn-cli --root /path/to/.minecraft install neoforge 1.21.1 21.1.209
 cairn-cli --root /path/to/.minecraft install modpack ~/Downloads/pack.mrpack
+cairn-cli --root /path/to/.minecraft upgrade "整合包版本名" ~/Downloads/pack-2.0.mrpack --list
 cairn-cli --root /path/to/.minecraft export "1.21.1 NeoForge" ~/pack.mrpack
 cairn-cli --root /path/to/.minecraft launch "1.21.1 NeoForge" --gc zgc --dry-run
 cairn-cli bench
@@ -156,7 +159,7 @@ cairn-cli bench
 - **尚未完成 / 待验证**：
   - Windows 由 CI 原生静态 CRT 构建，但**尚未在 Windows 实机完整验证**；
   - 账户令牌目前为 Unix `0600` 文件存储，尚未接入系统钥匙串（Windows Credential Manager / Linux Secret Service）；
-  - 皮肤上传/更换、整合包增量更新、macOS 支持。
+  - 皮肤上传/更换、服务器版升级整合包、macOS 支持。
 
 ## 代码结构与文档
 

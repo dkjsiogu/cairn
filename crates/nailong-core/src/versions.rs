@@ -50,6 +50,9 @@ pub struct Pack {
     /// 导入时的文件名。
     #[serde(default)]
     pub source: String,
+    /// 整合包自己的版本号；0.50 以前导入的、有的格式没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// 写在版本 JSON 的 `cairn` 里：这个版本是什么、怎么装的。
@@ -334,10 +337,33 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
     if std::fs::hard_link(from, &tmp).is_err() {
         std::fs::copy(from, &tmp).map_err(|e| io(from, e))?;
     }
-    std::fs::rename(&tmp, to).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io(to, e)
-    })
+    let result = std::fs::rename(&tmp, to).map_err(|e| io(to, e));
+    // `to` 本来就是同一个文件的硬链接时（补全、升级时再写一次），改名什么都不做，临时文件还在。
+    let _ = std::fs::remove_file(&tmp);
+    remove_stale_temps(to);
+    result
+}
+
+/// 0.49.1 以前补全过的版本会留下 `<名字>.jar.tmp-<进程号>`：清掉十分钟以前的，正在写的不碰。
+fn remove_stale_temps(to: &Path) {
+    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.tmp-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(600));
+        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// 删掉一个版本：整个文件夹移到回收站，包括存档。这个版本的启动参数也去掉。
@@ -884,6 +910,37 @@ mod tests {
     fn write(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn linking_the_same_jar_twice_leaves_no_temp_file() {
+        let root = temp_root("relink");
+        let from = root.dir().join("cache.jar");
+        write(&from, b"jar");
+        let to = root.dir().join("v/v.jar");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        // 以前留下的：一小时前的清掉，刚写的不碰。
+        let stale = root.dir().join("v/v.jar.tmp-1");
+        write(&stale, b"old");
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let fresh = root.dir().join("v/v.jar.tmp-2");
+        write(&fresh, b"writing");
+        link_or_copy(&from, &to).unwrap();
+        std::fs::remove_file(&fresh).unwrap();
+        // 再来一次：`to` 已经是同一个文件的硬链接。
+        link_or_copy(&from, &to).unwrap();
+        let names: Vec<String> = std::fs::read_dir(to.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, ["v.jar"]);
+        let _ = std::fs::remove_dir_all(root.dir());
     }
 
     /// 缓存里放一个原版和一个继承它的加载器 profile，像安装后那样。

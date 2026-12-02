@@ -69,6 +69,27 @@ enum Commands {
         #[arg(long = "include")]
         include: Vec<String>,
     },
+    /// 升级整合包：新版本和现在的文件比一比，谁改了听谁的。不加 --yes 只列出要做什么
+    Upgrade {
+        /// 要升级的版本
+        name: String,
+        /// 新版本的整合包文件
+        pack: PathBuf,
+        /// 旧版本的整合包文件（0.50 以前装的没有记录时，给了就分得清哪些是你加的）
+        #[arg(long)]
+        old: Option<PathBuf>,
+        /// 另装一份（新版本名），原来的不动
+        #[arg(long)]
+        beside: Option<String>,
+        /// 不给世界做快照
+        #[arg(long)]
+        no_snapshot: bool,
+        /// 自动处理的也列出来
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     /// 清理没有版本在用的运行库、资源和缓存；不加 --yes 只列出能释放多少
     Clean {
         #[arg(long)]
@@ -222,6 +243,163 @@ fn main() -> anyhow::Result<()> {
             for warning in &report.warnings {
                 println!("  ! {warning}");
             }
+        }
+        Commands::Upgrade {
+            name,
+            pack,
+            old,
+            beside,
+            no_snapshot,
+            list,
+            yes,
+        } => {
+            use nailong_core::upgrade::{self, Case, Change, Compat};
+            let start = std::time::Instant::now();
+            let plan = upgrade::prepare(
+                &root,
+                &name,
+                &pack,
+                old.as_deref(),
+                &cli.mirror,
+                &cli_progress(),
+            )?;
+            let from =
+                plan.old
+                    .as_ref()
+                    .map(|l| l.title())
+                    .unwrap_or_else(|| match &plan.old_version {
+                        Some(v) => format!("{v}（没有记录）"),
+                        None => "（没有记录）".into(),
+                    });
+            println!(
+                "\n{} → {}　MC {} → {}　{} {} → {} {}",
+                from,
+                plan.new_lock.title(),
+                plan.old_mc,
+                plan.staged.mc,
+                plan.old_loader.label(),
+                plan.old_loader_version.clone().unwrap_or_default(),
+                plan.staged.loader.label(),
+                plan.staged.loader_version.clone().unwrap_or_default(),
+            );
+            let s = plan.summary();
+            println!(
+                "更新 {} · 新加 {} · 去掉 {} · 配置更新 {} · 留你的 {} · 要你选 {}（准备用时 {:.1} 秒）",
+                s.updated,
+                s.added,
+                s.removed,
+                s.configs,
+                s.kept,
+                s.asks,
+                start.elapsed().as_secs_f64()
+            );
+            if list {
+                for c in plan.content.iter().filter(|c| !c.case.ask()) {
+                    let what = if c.case == Case::Added {
+                        "新加"
+                    } else {
+                        "更新"
+                    };
+                    let path = |s: &Option<upgrade::Side>| {
+                        s.as_ref().map(|s| s.path.clone()).unwrap_or_default()
+                    };
+                    println!(
+                        "  · {what} {}：{} → {}",
+                        c.name,
+                        path(&c.mine),
+                        path(&c.new)
+                    );
+                }
+                for f in plan.files.iter().filter(|f| !f.ask()) {
+                    let what = match &f.change {
+                        Change::Take => "用新包的".to_string(),
+                        Change::Delete => "删掉".to_string(),
+                        Change::Keep => "留你的".to_string(),
+                        Change::Merged { kept, .. } => format!("合并，留你 {kept} 个键"),
+                        _ => String::new(),
+                    };
+                    println!("  · {}：{what}", f.path);
+                }
+            }
+            for c in plan.content.iter().filter(|c| c.case.ask()) {
+                let what = match c.case {
+                    Case::YouChanged => "你换过版本",
+                    Case::YouRemoved => "你删过，新包还有",
+                    Case::PackRemoved => "整合包去掉了",
+                    Case::YouAdded => "你自己加的",
+                    Case::BothAdded => "你加的，新包也带了",
+                    Case::Unknown => "新包里没有",
+                    Case::Update | Case::Added => "",
+                };
+                let pick = if c.keep_mine {
+                    "照你的"
+                } else {
+                    "照新包"
+                };
+                let compat = match &c.compat {
+                    Compat::Same => String::new(),
+                    Compat::Fits => " · 能用".into(),
+                    Compat::Update(r) => format!(" · 换成 {}", r.version),
+                    Compat::Missing => " · 没有适配的，停用".into(),
+                    Compat::Unknown => " · 查不到，停用".into(),
+                };
+                let blocks = if c.blocks { " · 加了方块" } else { "" };
+                println!("  [{pick}] {}：{what}{compat}{blocks}", c.name);
+            }
+            for f in plan.files.iter().filter(|f| f.ask()) {
+                let pick = if f.keep_mine {
+                    "留你的"
+                } else {
+                    "用新包"
+                };
+                match &f.change {
+                    Change::Conflict(m) => {
+                        println!(
+                            "  [{pick}] {}：{} 个键两边都改了",
+                            f.path,
+                            m.conflicts.len()
+                        );
+                        for c in m.conflicts.iter().take(5) {
+                            println!("      {} = 你 {} / 新包 {}", c.key, c.mine, c.pack);
+                        }
+                    }
+                    _ => println!("  [{pick}] {}：整份两边都改了", f.path),
+                }
+            }
+            if !plan.new_worlds.is_empty() {
+                println!("  新包带的世界：{}", plan.new_worlds.join("、"));
+            }
+            if !yes {
+                println!("\n加 --yes 按上面的默认选择升级");
+                plan.discard();
+                return Ok(());
+            }
+            let report = match beside {
+                Some(new_name) => {
+                    upgrade::apply_beside(&root, plan, &new_name, &cli.mirror, &cli_progress())?
+                }
+                None => upgrade::apply(
+                    &root,
+                    plan,
+                    upgrade::Options {
+                        snapshot_worlds: !no_snapshot,
+                    },
+                    &cli.mirror,
+                    &cli_progress(),
+                )?,
+            };
+            println!(
+                "✓ 「{}」：更新 {}、新加 {}、去掉 {}、留你的 {}、停用 {}、换成新版本 {}，世界 {} 个，共用时 {:.1} 秒",
+                report.id,
+                report.updated,
+                report.added,
+                report.removed,
+                report.kept,
+                report.disabled,
+                report.replaced,
+                report.worlds,
+                start.elapsed().as_secs_f64()
+            );
         }
         Commands::Clean { yes, list } => {
             let plan = versions::plan_cleanup(&root)?;

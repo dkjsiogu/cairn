@@ -8,7 +8,7 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 
 [简体中文](README.md) | **English**
 
-> Current version: **0.49.1** (preview) · [Changelog](CHANGELOG.md)
+> Current version: **0.50.0** (preview) · [Changelog](CHANGELOG.md)
 
 ## Why Cairn
 
@@ -59,6 +59,8 @@ Six modpack formats are auto-detected on drag-and-drop, and any version can be e
 | HMCL | `modpack.json` + `minecraft/pack.json` | Embedded manifest converted to profile |
 | ATLauncher | `instance.json` | Embedded manifest converted to profile |
 
+When a modpack releases a new version, drag it in to upgrade: worlds, settings and mods you added are kept, config files are merged key by key, and anything unclear is listed for you to choose. If the Minecraft version changes, the new version is installed beside the old one. A restore point and world snapshots are taken first.
+
 The Content page unifies **Installed** and **Discover** for mods, resource packs and shaders (Modrinth + CurseForge real category tree), resolves `required` / `optional` / `incompatible` dependencies, supports batch drag-and-drop import, status filters, duplicate detection and confirmed updates.
 
 ### Accounts, screenshots & updates
@@ -85,9 +87,9 @@ Vanilla, Fabric, Forge and NeoForge. The interface is in Chinese.
 | Platform | File | Size | Requirements |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | ~9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.49.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.49.1_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.50.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.0_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
 | Server edition · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | ~9 MB | Windows 10/11, untested on real machines |
-| Server edition · Linux x64 (deb) | [cairn-server_0.49.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.49.1_amd64.deb) | ~3.8 MB | Same as above |
+| Server edition · Linux x64 (deb) | [cairn-server_0.50.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.0_amd64.deb) | ~3.8 MB | Same as above |
 
 Checksums: [SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS) (Cairn can download Mojang's Java runtime automatically if none is installed).
 
@@ -110,7 +112,7 @@ sudo apt update && sudo apt install cairn
 Or install the `.deb` directly (adds the same apt source and replaces `nailong`):
 
 ```bash
-sudo apt install ./cairn_0.49.1_amd64.deb
+sudo apt install ./cairn_0.50.0_amd64.deb
 ```
 
 Default data lives in `~/.local/share/cairn/.minecraft` (override with `--root` or in Settings). To disable system background upgrades: `sudo rm /etc/apt/apt.conf.d/52cairn-auto-update`. Uninstall: `sudo apt remove cairn`.
@@ -137,6 +139,7 @@ cairn-cli --root /path/to/.minecraft list
 cairn-cli --root /path/to/.minecraft java-install 21
 cairn-cli --root /path/to/.minecraft install neoforge 1.21.1 21.1.209
 cairn-cli --root /path/to/.minecraft install modpack ~/Downloads/pack.mrpack
+cairn-cli --root /path/to/.minecraft upgrade "Pack version name" ~/Downloads/pack-2.0.mrpack --list
 cairn-cli --root /path/to/.minecraft export "1.21.1 NeoForge" ~/pack.mrpack
 cairn-cli --root /path/to/.minecraft launch "1.21.1 NeoForge" --gc zgc --dry-run
 cairn-cli bench
@@ -150,7 +153,7 @@ cairn-cli bench
 - **Remaining**:
   - Windows binaries are built in CI with static CRT, but **have not yet been tested on a real Windows machine**;
   - Tokens live in a `0600` file rather than the OS keychain (Credential Manager / Secret Service);
-  - Skin upload/editing, full modpack updates, and macOS support.
+  - Skin upload/editing, modpack upgrades in the server edition, and macOS support.
 
 ## Project layout
 

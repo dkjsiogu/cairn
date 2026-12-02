@@ -36,6 +36,10 @@ pub struct Snapshot {
     /// `game_dir`). Older snapshots lack this field and default to empty.
     #[serde(default)]
     pub extra_files: Vec<String>,
+    /// 这个恢复点还管的文件夹（游戏目录第一层，比如升级整合包时的 `kubejs`）。
+    /// 退回时整个换掉，和 `mods`、`config` 一样。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_roots: Vec<String>,
 }
 
 fn instance_dir(game_dir: &Path) -> PathBuf {
@@ -84,7 +88,7 @@ fn modified_nanos(meta: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn safe_relative(path: &str) -> Result<PathBuf> {
+pub(crate) fn safe_relative(path: &str) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in Path::new(path).components() {
         match component {
@@ -105,7 +109,7 @@ fn object_path(game_dir: &Path, hash: &str) -> Result<PathBuf> {
     Ok(objects_dir(game_dir).join(&hash[..2]).join(&hash[2..]))
 }
 
-fn hash_file(path: &Path) -> Result<(String, u64)> {
+pub(crate) fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut file = fs::File::open(path).map_err(|e| crate::error::io(path, e))?;
     let mut sha = Sha1::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -175,6 +179,27 @@ pub fn backup(game_dir: &Path, reason: &str) -> Result<Snapshot> {
 /// JSON and patched client jar. Files absent at backup time are recorded so a
 /// later restore removes a loader file that did not exist before.
 pub fn backup_extra(game_dir: &Path, reason: &str, extra: &[String]) -> Result<Snapshot> {
+    backup_with(game_dir, reason, &[], extra)
+}
+
+/// 像 [`backup_extra`]，再加几个要管的第一层文件夹（`saves` 不行，世界有自己的快照）。
+pub fn backup_with(
+    game_dir: &Path,
+    reason: &str,
+    roots: &[String],
+    extra: &[String],
+) -> Result<Snapshot> {
+    let mut extra_roots: Vec<String> = Vec::new();
+    for root in roots {
+        let relative = safe_relative(root)?;
+        if relative.components().count() != 1 || root == "saves" {
+            return Err(Error::Plain(format!("恢复点不能管这个文件夹: {root}")));
+        }
+        if !ROOTS.contains(&root.as_str()) && !extra_roots.contains(root) {
+            extra_roots.push(root.clone());
+        }
+    }
+    extra_roots.sort();
     let objects = objects_dir(game_dir);
     fs::create_dir_all(&objects).map_err(|e| crate::error::io(&objects, e))?;
     let old_cache = load_hash_cache(game_dir);
@@ -218,7 +243,11 @@ pub fn backup_extra(game_dir: &Path, reason: &str, extra: &[String]) -> Result<S
         });
         Ok(())
     };
-    for root in ROOTS {
+    for root in ROOTS
+        .iter()
+        .copied()
+        .chain(extra_roots.iter().map(String::as_str))
+    {
         let base = game_dir.join(root);
         if base.is_dir() {
             walk(&base, Path::new(root), &mut add)?;
@@ -261,6 +290,7 @@ pub fn backup_extra(game_dir: &Path, reason: &str, extra: &[String]) -> Result<S
         bytes,
         files,
         extra_files,
+        extra_roots,
     };
     let dir = snapshots_dir(game_dir);
     fs::create_dir_all(&dir).map_err(|e| crate::error::io(&dir, e))?;
@@ -304,8 +334,20 @@ pub fn restore(game_dir: &Path, id: &str) -> Result<usize> {
     let data = fs::read(&path).map_err(|e| crate::error::io(&path, e))?;
     let snapshot: Snapshot =
         serde_json::from_slice(&data).map_err(|e| Error::Plain(format!("恢复点损坏: {e}")))?;
-    backup(game_dir, "恢复前自动留档")?;
-    for root in ROOTS {
+    backup_with(
+        game_dir,
+        "恢复前自动留档",
+        &snapshot.extra_roots,
+        &snapshot.extra_files,
+    )?;
+    for root in ROOTS
+        .iter()
+        .copied()
+        .chain(snapshot.extra_roots.iter().map(String::as_str))
+    {
+        if safe_relative(root)?.components().count() != 1 || root == "saves" {
+            return Err(Error::Plain(format!("恢复点损坏: {root}")));
+        }
         let base = game_dir.join(root);
         if base.is_dir() {
             fs::remove_dir_all(&base).map_err(|e| crate::error::io(&base, e))?;

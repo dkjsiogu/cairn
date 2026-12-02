@@ -86,6 +86,8 @@ pub(crate) struct Activity {
     /// 这样先做完的小步骤不会让总进度一下子到 100%。没列出的步骤各占 1。
     expected: Vec<(&'static str, f32)>,
     started: Instant,
+    /// 进度页标题前面那个词；不给就按任务种类来（「正在安装」之类）。
+    pub(crate) verb: Option<&'static str>,
 }
 
 impl Activity {
@@ -100,9 +102,15 @@ impl Activity {
             shown: 0.0,
             expected: Vec::new(),
             started: Instant::now(),
+            verb: None,
         };
         activity.update(Progress::stage(stage));
         activity
+    }
+
+    pub(crate) fn verb(mut self, verb: &'static str) -> Self {
+        self.verb = Some(verb);
+        self
     }
 
     /// 说明这个任务大概有哪几步、各占多少（见 [`plan`] 里的几种）。
@@ -306,6 +314,13 @@ pub(crate) mod plan {
         ("解压", 10.0),
         ("运行库", 10.0),
         ("客户端", 5.0),
+    ];
+    /// 升级整合包：换适配的 Mod、世界快照、恢复点，再换文件。
+    pub(crate) const PACK_UPGRADE: &[(&str, f32)] = &[
+        ("下载适配", 25.0),
+        ("快照", 35.0),
+        ("恢复点", 15.0),
+        ("升级整合包|装成新版本", 25.0),
     ];
     /// 下载 Mod、资源包、光影或更新它们。
     pub(crate) const CONTENT: &[(&str, f32)] = &[("Mod 文件", 85.0), ("前置|依赖", 10.0)];

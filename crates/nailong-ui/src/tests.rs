@@ -43,8 +43,9 @@ fn version_rows_read_the_cairn_record_or_guess() {
             "profile":"neoforge-21.1.209","pack":{"name":"城市","format":"mrpack"}}}"#,
     )
     .unwrap();
+    let (mc, loader, version, pack) = version_info(&root, "生存");
     assert_eq!(
-        version_info(&root, "生存"),
+        (mc, loader, version, pack.map(|p| p.name)),
         (
             "1.21.1".to_string(),
             LoaderKind::NeoForge,
@@ -117,6 +118,7 @@ fn row(id: &str, mc: &str, loader: LoaderKind, version: Option<&str>, pack: Opti
         loader_version: version.map(str::to_string),
         game_dir: PathBuf::new(),
         pack: pack.map(str::to_string),
+        pack_version: None,
         health: Default::default(),
     }
 }

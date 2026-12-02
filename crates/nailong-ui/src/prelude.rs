@@ -29,6 +29,7 @@ pub(crate) use crate::app::*;
 pub(crate) use crate::dialogs::account::*;
 pub(crate) use crate::dialogs::add_account::*;
 pub(crate) use crate::dialogs::log;
+pub(crate) use crate::dialogs::pack_upgrade::PackUpgradeState;
 pub(crate) use crate::dialogs::rollback::RollbackState;
 pub(crate) use crate::dialogs::settings::memory_stepper;
 pub(crate) use crate::dialogs::update::{UpdateState, update_pill};

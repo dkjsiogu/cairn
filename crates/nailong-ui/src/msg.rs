@@ -235,6 +235,8 @@ impl App {
                     self.content.error = Some(content_error(e));
                 }
                 Msg::ExportDone(result) => self.finish_export(result),
+                Msg::PackPlanned(result) => self.finish_pack_prepare(result),
+                Msg::PackUpgraded(from, result) => self.finish_pack_apply(from, result),
                 Msg::ContentDone(done) => {
                     self.busy = None;
                     self.cancel_requested = false;
@@ -524,6 +526,10 @@ pub(crate) enum Msg {
     ContentDone(ContentDone),
     /// 导出整合包做完了。
     ExportDone(Result<nailong_core::export::Report, String>),
+    /// 升级整合包准备好了：比较的结果，等玩家确认。
+    PackPlanned(Result<Box<nailong_core::upgrade::Plan>, String>),
+    /// 升级整合包做完了：（原来的版本名，结果）。
+    PackUpgraded(String, Result<nailong_core::upgrade::Report, String>),
     ModsInstalled(Result<Vec<installed::InstalledEntry>, String>),
     ModsUpdates(Result<Vec<installed::UpdateCandidate>, String>),
     Browse {

@@ -72,7 +72,19 @@ impl App {
         );
     }
 
+    /// 导入整合包。已经装过同一个包时先问：升级现有的，还是另装一份。
     pub(crate) fn start_modpack(&mut self, path: PathBuf) {
+        if self.busy.is_some() {
+            return;
+        }
+        if path.is_file() && self.ask_pack_upgrade(&path) {
+            return;
+        }
+        self.start_modpack_fresh(path);
+    }
+
+    /// 当成新的整合包导入，不问。
+    pub(crate) fn start_modpack_fresh(&mut self, path: PathBuf) {
         if self.busy.is_some() {
             return;
         }
@@ -513,6 +525,13 @@ impl App {
                                 {
                                     pick(RowAction::Export);
                                 }
+                                if row.pack.is_some()
+                                    && ui
+                                        .add_enabled(!busy, egui::Button::new("升级整合包…"))
+                                        .clicked()
+                                {
+                                    pick(RowAction::UpgradePack);
+                                }
                                 ui.separator();
                                 if ui
                                     .add_enabled(
@@ -781,6 +800,7 @@ impl App {
                                 .color(t::sub()),
                         );
                         ui.add_space(8.0);
+                        let mut upgrade_pack = false;
                         let info_frame = egui::Frame::new()
                             .fill(t::surface())
                             .stroke(egui::Stroke::new(1.0, t::hairline()))
@@ -805,7 +825,32 @@ impl App {
                                     ui.add_space(6.0);
                                     ui.separator();
                                     ui.add_space(6.0);
-                                    info_line(ui, "整合包", pack);
+                                    let value = match &row.pack_version {
+                                        Some(v) => format!("{pack} · {v}"),
+                                        None => pack.clone(),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("整合包")
+                                                .size(13.0)
+                                                .color(t::sub()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if action_link(ui, "升级…")
+                                                    .on_hover_text(
+                                                        "换成这个整合包的新版本，存档和你的改动会留着",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    upgrade_pack = true;
+                                                }
+                                                ui.add_space(8.0);
+                                                ui.label(egui::RichText::new(value).size(13.0));
+                                            },
+                                        );
+                                    });
                                 }
                                 ui.add_space(6.0);
                                 ui.separator();
@@ -830,6 +875,9 @@ impl App {
                             })
                             .response;
                         motion::rim_top(ui.painter(), info_frame.rect, motion::R_CARD);
+                        if upgrade_pack {
+                            self.begin_pack_upgrade(&row);
+                        }
 
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
@@ -944,6 +992,7 @@ impl App {
                 RowAction::Launch => self.start_launch(),
                 RowAction::OpenFolder => open_dir = Some(row.game_dir.clone()),
                 RowAction::Export => self.open_export(&row),
+                RowAction::UpgradePack => self.begin_pack_upgrade(&row),
                 RowAction::Duplicate => self.open_duplicate(&row),
                 RowAction::Rename => {
                     self.delete_confirm = None;
@@ -1554,7 +1603,7 @@ impl App {
                                         version,
                                         name,
                                     } => self.start_install_worker(mc, loader, version, name),
-                                    RepairTarget::Modpack(path) => self.start_modpack(path),
+                                    RepairTarget::Modpack(path) => self.start_modpack_fresh(path),
                                 }
                             }
                             ui.add_space(8.0);
@@ -1698,6 +1747,7 @@ enum RowAction {
     OpenFolder,
     Rename,
     Export,
+    UpgradePack,
     Duplicate,
     Delete,
 }

@@ -7,6 +7,7 @@ pub(crate) mod datadir;
 pub(crate) mod duplicate;
 pub(crate) mod export;
 pub(crate) mod log;
+pub(crate) mod pack_upgrade;
 pub(crate) mod palette;
 pub(crate) mod params;
 pub(crate) mod recovery;

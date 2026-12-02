@@ -28,6 +28,11 @@
   <url type="bugtracker">https://github.com/dkjsiogu/cairn/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.50.0" date="2026-12-02">
+      <description>
+        <p>Modpack upgrades: install a newer version of a modpack over the old one. Worlds, settings and mods you added are kept, config files are merged key by key, and anything unclear is listed for you to choose. When the Minecraft version changes, the new version is installed beside the old one. A restore point and world snapshots are taken first.</p>
+      </description>
+    </release>
     <release version="0.49.1" date="2026-12-01">
       <description>
         <p>Windows: Show in folder opens the right folder and selects the file again when the path contains spaces.</p>

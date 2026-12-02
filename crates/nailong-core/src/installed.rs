@@ -218,6 +218,20 @@ fn is_content_file(file: &str, kind: ContentKind) -> bool {
     }
 }
 
+/// 内容文件里写的名字和 mod id（Mod 才有 id）。打不开时名字用文件名。
+pub fn archive_info(path: &Path, kind: ContentKind) -> (String, Option<String>) {
+    let file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let file = file
+        .strip_suffix(DISABLED_SUFFIX)
+        .unwrap_or(&file)
+        .to_string();
+    let meta = inspect_archive(path, kind, &file);
+    (meta.name, meta.mod_id)
+}
+
 struct ArchiveMeta {
     name: String,
     mod_id: Option<String>,
