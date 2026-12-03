@@ -93,7 +93,7 @@ pub fn install_client(
                 continue;
             };
             if let Some(entry) = raw.strip_prefix('/') {
-                let dest = work.join(entry.replace('/', "_"));
+                let dest = work.join(safe_extracted_name(entry));
                 if let Ok(bytes) = read_bytes(&mut zip, entry) {
                     std::fs::write(&dest, bytes).map_err(|e| crate::error::io(&dest, e))?;
                     extracted.insert(raw.to_string(), dest);
@@ -321,6 +321,25 @@ fn read_json(zip: &mut zip::ZipArchive<File>, name: &str) -> Result<Value> {
         .map_err(|e| Error::Install(format!("{name} 解析失败: {e}")))
 }
 
+/// 从安装包里解出来的临时文件名，确保落在工作目录里面。
+fn safe_extracted_name(entry: &str) -> String {
+    let clean = entry.replace(['/', '\\', ':', '\0'], "_");
+    if clean.is_empty() || clean == "." || clean == ".." {
+        format!("_{clean}")
+    } else {
+        clean
+    }
+}
+
+/// 安装包里写的库路径；出了 `libraries/` 的不认。
+fn written_path(artifact: &Value) -> Result<Option<PathBuf>> {
+    match artifact.get("path").and_then(|v| v.as_str()) {
+        None | Some("") => Ok(None),
+        Some(path) if crate::paths::is_inside_path(path) => Ok(Some(PathBuf::from(path))),
+        Some(path) => Err(Error::Install(format!("安装包里有不安全的路径：{path}"))),
+    }
+}
+
 fn installer_specs(root: &Root, profile: &Value) -> Result<Vec<FileSpec>> {
     let mut specs = Vec::new();
     for lib in profile
@@ -337,16 +356,12 @@ fn installer_specs(root: &Root, profile: &Value) -> Result<Vec<FileSpec>> {
             continue;
         };
         let url = artifact["url"].as_str().unwrap_or_default().to_string();
-        let path = artifact
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .or_else(|| {
-                lib.get("name")
-                    .and_then(|v| v.as_str())
-                    .and_then(|n| Coord::parse(n).ok())
-                    .map(|c| c.rel_path())
-            });
+        let path = written_path(artifact)?.or_else(|| {
+            lib.get("name")
+                .and_then(|v| v.as_str())
+                .and_then(|n| Coord::parse(n).ok())
+                .map(|c| c.rel_path())
+        });
         let Some(path) = path else {
             continue;
         };
@@ -376,13 +391,11 @@ fn installer_paths(root: &Root, profile: &Value) -> Result<HashMap<String, PathB
         let Some(name) = lib.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let path = lib
-            .get("downloads")
-            .and_then(|v| v.get("artifact"))
-            .and_then(|a| a.get("path"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .or_else(|| Coord::parse(name).ok().map(|c| c.rel_path()));
+        let written = match lib.get("downloads").and_then(|v| v.get("artifact")) {
+            Some(artifact) => written_path(artifact)?,
+            None => None,
+        };
+        let path = written.or_else(|| Coord::parse(name).ok().map(|c| c.rel_path()));
         if let Some(path) = path {
             map.insert(name.to_string(), root.libraries().join(path));
         }

@@ -101,7 +101,7 @@ Description: Lightweight Minecraft launcher
  .
  It can install Minecraft with Fabric, NeoForge, Forge or no loader, shows
  download progress, repairs incomplete files, and launches offline.
- It needs a Java 21 runtime installed.
+ It downloads the Java runtime a game version needs.
 EOF
 
 install -m755 packaging/linux/debian/postinst "$stage/DEBIAN/postinst"

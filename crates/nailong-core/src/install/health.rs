@@ -78,7 +78,11 @@ pub fn inspect(root: &Root, id: &str) -> Health {
             && let Some(objects) = index.get("objects").and_then(|v| v.as_object())
         {
             for obj in objects.values() {
-                let Some(hash) = obj.get("hash").and_then(|v| v.as_str()) else {
+                let Some(hash) = obj
+                    .get("hash")
+                    .and_then(|v| v.as_str())
+                    .filter(|h| manifest::is_asset_hash(h))
+                else {
                     continue;
                 };
                 let size = obj.get("size").and_then(|v| v.as_u64()).unwrap_or(0);

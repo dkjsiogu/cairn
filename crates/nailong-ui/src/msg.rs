@@ -33,6 +33,7 @@ impl App {
             }
         }
         let mut messages = Vec::new();
+        self.poll_saves();
         if let Some(rx) = &self.worlds.rx {
             while let Ok(msg) = rx.try_recv() {
                 messages.push(msg);
@@ -353,8 +354,8 @@ impl App {
                     self.home.verified = None;
                     self.play.tuning_cache.clear();
                     self.worlds.rx = None;
-                    if self.worlds.auto_backup_running {
-                        self.worlds.auto_backup_running = false;
+                    let automatic = std::mem::take(&mut self.worlds.auto_backup_running);
+                    if automatic {
                         self.worlds.backup.last_run = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
@@ -365,10 +366,43 @@ impl App {
                         Ok(note) => {
                             self.worlds.notice = Some(note);
                             self.worlds.error = None;
-                            self.reload_saves();
                         }
-                        Err(e) => self.worlds.error = Some(e),
+                        Err(e) => {
+                            // 自动备份时玩家多半不在存档页：别的页面也要看得到。
+                            if automatic && self.page != Page::Worlds {
+                                self.error = Some(e.clone());
+                            }
+                            self.worlds.error = Some(e);
+                        }
                     }
+                    self.reload_saves();
+                }
+                Msg::WorldRemoved {
+                    name,
+                    permanent,
+                    result,
+                } => {
+                    self.worlds.busy = false;
+                    self.worlds.rx = None;
+                    self.home.cache = None;
+                    self.version_cache = None;
+                    match result {
+                        Ok(()) => {
+                            self.worlds.notice = Some(if permanent {
+                                format!("已删除「{name}」")
+                            } else {
+                                format!("已把「{name}」移到回收站")
+                            });
+                        }
+                        Err(e) if permanent => {
+                            self.worlds.error = Some(format!("没能删除：{e}"));
+                        }
+                        Err(e) => {
+                            self.worlds.error = Some(e);
+                            self.worlds.delete_failed = Some(name);
+                        }
+                    }
+                    self.reload_saves();
                 }
                 Msg::WorldsImported {
                     row_id,
@@ -544,6 +578,12 @@ pub(crate) enum Msg {
         result: Result<mods::SearchPage, String>,
     },
     SavesDone(Result<String, String>),
+    /// 删世界做完了。
+    WorldRemoved {
+        name: String,
+        permanent: bool,
+        result: Result<(), String>,
+    },
     /// 拖进来的世界导入完了：放进了哪个版本、导入后的名字、没导进去的原因。
     WorldsImported {
         row_id: String,

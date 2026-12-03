@@ -1,6 +1,6 @@
 use crate::error::{Error, Result, json};
-use crate::paths::Root;
-use serde::{Deserialize, Serialize};
+use crate::paths::{Root, is_inside_path, is_plain_name};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -92,16 +92,53 @@ impl Context {
     }
 }
 
+// 版本文件可能来自整合包，里面的名字和路径会拼成要写的文件，读进来时就拦住。
+
+fn unsafe_path<E: serde::de::Error>(text: &str) -> E {
+    E::custom(format!("不安全的路径：{text}"))
+}
+
+/// 要当文件名或目录名用的编号：非空且不能越界。
+fn file_name<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let name = String::deserialize(d)?;
+    if is_plain_name(&name) {
+        Ok(name)
+    } else {
+        Err(unsafe_path(&name))
+    }
+}
+
+fn optional_name<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(name) if !is_plain_name(&name) => Err(unsafe_path(&name)),
+        other => Ok(other),
+    }
+}
+
+/// 库的相对路径。空的等于没写。
+fn optional_path<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(path) if !path.is_empty() && !is_inside_path(&path) => Err(unsafe_path(&path)),
+        other => Ok(other),
+    }
+}
+
+/// 资源索引里的哈希，拿来拼文件路径。
+pub fn is_asset_hash(hash: &str) -> bool {
+    hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionJson {
+    #[serde(deserialize_with = "file_name")]
     pub id: String,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
     #[serde(rename = "mainClass", default)]
     pub main_class: Option<String>,
-    #[serde(rename = "inheritsFrom", default)]
+    #[serde(rename = "inheritsFrom", default, deserialize_with = "optional_name")]
     pub inherits_from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_name")]
     pub jar: Option<String>,
     #[serde(default)]
     pub assets: Option<String>,
@@ -217,7 +254,7 @@ pub struct LibDownloads {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_path")]
     pub path: Option<String>,
     #[serde(default)]
     pub sha1: Option<String>,
@@ -251,6 +288,7 @@ pub struct DownloadInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetIndex {
+    #[serde(deserialize_with = "file_name")]
     pub id: String,
     #[serde(default)]
     pub sha1: Option<String>,
@@ -285,6 +323,7 @@ pub struct LoggingClient {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogFile {
+    #[serde(deserialize_with = "file_name")]
     pub id: String,
     #[serde(default)]
     pub sha1: Option<String>,
@@ -697,6 +736,15 @@ impl Coord {
         if parts.len() < 3 {
             return Err(Error::Unsupported(format!("无效的库坐标: {name}")));
         }
+        if !is_plain_name(parts[0])
+            || parts[0].split('.').any(|seg| seg.is_empty())
+            || !is_plain_name(parts[1])
+            || !is_plain_name(parts[2])
+            || !parts.get(3).is_none_or(|c| is_plain_name(c))
+            || !is_plain_name(&ext)
+        {
+            return Err(Error::Unsupported(format!("不安全的库坐标: {name}")));
+        }
         Ok(Self {
             group: parts[0].to_string(),
             artifact: parts[1].to_string(),
@@ -785,11 +833,11 @@ pub fn library_specs_for(
             continue;
         }
         if let Some((_cl, a)) = lib.native_artifact(ctx) {
-            out.push(spec_from_artifact(root, lib, &a));
+            out.extend(spec_from_artifact(root, lib, &a));
             continue;
         }
         if let Some((_path, a)) = lib.artifact() {
-            out.push(spec_from_artifact(root, lib, &a));
+            out.extend(spec_from_artifact(root, lib, &a));
             continue;
         }
         if let Ok(c) = Coord::parse(&lib.name) {
@@ -815,12 +863,12 @@ pub fn library_specs_for(
     out
 }
 
-fn spec_from_artifact(root: &Root, lib: &Library, a: &Artifact) -> crate::http::FileSpec {
-    let path = a.path.clone().unwrap_or_else(|| {
-        Coord::parse(&lib.name)
-            .map(|c| c.rel_path().to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default()
-    });
+/// 没写路径、库名又读不懂的，不知道该放哪，不下。
+fn spec_from_artifact(root: &Root, lib: &Library, a: &Artifact) -> Option<crate::http::FileSpec> {
+    let path = match a.path.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => Coord::parse(&lib.name).ok()?.rel_path(),
+    };
     let url = if a.url.is_empty() {
         // Processor outputs (Forge/NeoForge patched client) have no URL;
         // the processor engine creates the file locally.
@@ -836,14 +884,14 @@ fn spec_from_artifact(root: &Root, lib: &Library, a: &Artifact) -> crate::http::
             .map(|c| c.url(&base))
             .unwrap_or_else(|_| a.url.clone())
     };
-    crate::http::FileSpec {
+    Some(crate::http::FileSpec {
         url,
         dest: root.libraries().join(path),
         sha1: a.sha1.clone(),
         size: a.size,
         verify_existing: true,
         label: None,
-    }
+    })
 }
 
 pub fn classpath(root: &Root, resolved: &Resolved, ctx: &Context) -> Vec<PathBuf> {
@@ -880,10 +928,19 @@ pub fn native_jars(root: &Root, resolved: &Resolved, ctx: &Context) -> Vec<PathB
         if !lib.allowed(ctx) {
             continue;
         }
-        if let Some((_cl, a)) = lib.native_artifact(ctx) {
-            let path = a.path.clone().unwrap_or_default();
+        if let Some((cl, a)) = lib.native_artifact(ctx) {
+            let path = match a.path.as_deref().filter(|p| !p.is_empty()) {
+                Some(path) => PathBuf::from(path),
+                None => match Coord::parse(&lib.name) {
+                    Ok(mut coord) => {
+                        coord.classifier = Some(cl);
+                        coord.rel_path()
+                    }
+                    Err(_) => continue,
+                },
+            };
             let p = root.libraries().join(path);
-            if p.exists() {
+            if p.is_file() {
                 out.push(p);
             }
         }
@@ -994,6 +1051,97 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("neoform-1.21.1-data.zip")
         );
+    }
+
+    #[test]
+    fn coords_cannot_leave_the_libraries_folder() {
+        for name in [
+            "a:/home/u/x:1",
+            "a:../../x:1",
+            "a:x:..",
+            "a/..:x:1",
+            "a:x:1:../c",
+            "a:x:1@d/../../e",
+            "a::1",
+            ":b:1",
+            "a..b:x:1",
+            "a:x:1:",
+            "a:x:1@",
+            "a:x:1@jar:x",
+        ] {
+            assert!(Coord::parse(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn version_files_with_escaping_paths_are_refused() {
+        let version = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({"id": "x"});
+            for (key, item) in extra.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            serde_json::from_value::<VersionJson>(value)
+        };
+        let library = |path: &str| {
+            version(serde_json::json!({"libraries": [
+                {"name": "a:b:1", "downloads": {"artifact": {"path": path, "url": ""}}}
+            ]}))
+        };
+        assert!(library("a/b/1/b-1.jar").is_ok());
+        assert!(library("").is_ok());
+        for path in ["../x", "a/../../x", "/etc/x", "a\\..\\x", "C:/x"] {
+            assert!(library(path).is_err(), "{path}");
+        }
+        assert!(version(serde_json::json!({"id": ""})).is_err());
+        assert!(version(serde_json::json!({"id": "../x"})).is_err());
+        assert!(version(serde_json::json!({"id": "C:x"})).is_err());
+        assert!(version(serde_json::json!({"jar": ""})).is_err());
+        assert!(version(serde_json::json!({"jar": "../x"})).is_err());
+        assert!(version(serde_json::json!({"inheritsFrom": ""})).is_err());
+        assert!(version(serde_json::json!({"inheritsFrom": "a/b"})).is_err());
+        assert!(version(serde_json::json!({"assetIndex": {"id": "../x"}})).is_err());
+        assert!(
+            version(serde_json::json!({"logging": {"client":
+            {"argument": "", "file": {"id": "/x", "url": ""}}}}))
+            .is_err()
+        );
+        assert!(is_asset_hash("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+        assert!(!is_asset_hash("../x"));
+        assert!(!is_asset_hash("中文"));
+    }
+
+    #[test]
+    fn native_jars_skip_empty_paths_instead_of_returning_libraries_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("cairn-natives-{}", uuid::Uuid::new_v4().simple()));
+        let root = Root::new(&dir);
+        std::fs::create_dir_all(root.libraries()).unwrap();
+        let lib: Library = serde_json::from_value(serde_json::json!({
+            "name": "bad-coord",
+            "natives": {"linux": "natives-linux"},
+            "downloads": {
+                "classifiers": {
+                    "natives-linux": {"path": "", "url": ""}
+                }
+            }
+        }))
+        .unwrap();
+        let resolved = Resolved {
+            id: "x".into(),
+            main_class: "Main".into(),
+            client_jar: root.client_jar("x"),
+            client_jar_id: "x".into(),
+            asset_index: None,
+            libraries: vec![lib],
+            arguments: Arguments::default(),
+            legacy_arguments: None,
+            java_major: None,
+            java_component: None,
+            logging: None,
+            chain: vec!["x".into()],
+        };
+        assert!(native_jars(&root, &resolved, &linux()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

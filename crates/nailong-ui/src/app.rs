@@ -99,6 +99,9 @@ impl App {
                 confirm: None,
                 confirm_backup: None,
                 snapshots: HashMap::new(),
+                repo: (0, 0),
+                scan: None,
+                delete_failed: None,
                 rx: None,
                 busy: false,
                 notice: None,
@@ -420,6 +423,7 @@ impl App {
                 "chunks" | "chunks-picked" => {
                     if let Some(row) = &row {
                         app.open_saves(row.clone());
+                        app.wait_saves();
                         let world = app.worlds.selected.clone().unwrap_or_default();
                         let newest = app
                             .worlds
@@ -1208,6 +1212,7 @@ impl eframe::App for App {
         if self.busy.is_some()
             || self.login.busy
             || self.worlds.rx.is_some()
+            || self.worlds.scan.is_some()
             || self.content.rx.is_some()
             || self.content.scan_rx.is_some()
             || self.rollback.rx.is_some()

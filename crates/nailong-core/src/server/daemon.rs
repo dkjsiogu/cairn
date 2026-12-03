@@ -764,7 +764,7 @@ impl Daemon<'_> {
         self.wrote = Instant::now();
         let path = run_dir(self.data, &self.server.id).join("status.json");
         if let Ok(bytes) = serde_json::to_vec(&self.status)
-            && crate::paths::write_atomic(&path, &bytes).is_err()
+            && crate::paths::write_volatile(&path, &bytes).is_err()
         {
             // Windows 上正好有人在读时换不掉，下一轮再写。
             self.dirty = true;

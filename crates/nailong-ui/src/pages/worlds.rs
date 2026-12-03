@@ -13,9 +13,16 @@ impl App {
             return;
         }
         self.selected = Some(row.id.clone());
+        // 换了目录：上一个版本的世界不留着。
+        if self.saves_game_dir().as_ref() != Some(&row.game_dir) {
+            self.worlds.list.clear();
+            self.worlds.snapshots.clear();
+            self.worlds.repo = (0, 0);
+        }
         self.worlds.row = Some(row);
         self.go(Page::Worlds);
         self.worlds.confirm = None;
+        self.worlds.delete_failed = None;
         self.worlds.confirm_backup = None;
         self.worlds.notice = None;
         self.worlds.error = None;
@@ -24,29 +31,118 @@ impl App {
         self.reload_saves();
     }
 
+    /// 重新读存档页的内容。世界大、快照多时要读一阵，放在后台。
     pub(crate) fn reload_saves(&mut self) {
         let Some(dir) = self.saves_game_dir() else {
             return;
         };
-        match saves::worlds(&dir) {
-            Ok(items) => {
-                self.worlds.snapshots.clear();
-                for world in &items {
-                    let items = snapshots::list(&dir, &world.name).unwrap_or_default();
-                    self.worlds.snapshots.insert(world.name.clone(), items);
-                }
+        let (tx, rx) = mpsc::channel();
+        self.worlds.scan = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_saves(&dir));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn poll_saves(&mut self) {
+        let Some(rx) = &self.worlds.scan else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("读取存档失败".into()),
+        };
+        self.worlds.scan = None;
+        self.show_saves(result);
+    }
+
+    /// 调试画面要接着用读到的内容，原地等。
+    #[cfg(debug_assertions)]
+    pub(crate) fn wait_saves(&mut self) {
+        if let Some(rx) = self.worlds.scan.take() {
+            let result = rx.recv().unwrap_or_else(|_| Err("读取存档失败".into()));
+            self.show_saves(result);
+        }
+    }
+
+    fn show_saves(&mut self, result: std::result::Result<SaveScan, String>) {
+        match result {
+            Ok(scan) => {
                 if self
                     .worlds
                     .selected
                     .as_ref()
-                    .is_none_or(|name| !items.iter().any(|world| &world.name == name))
+                    .is_none_or(|name| !scan.list.iter().any(|world| &world.name == name))
                 {
-                    self.worlds.selected = items.first().map(|world| world.name.clone());
+                    self.worlds.selected = scan.list.first().map(|world| world.name.clone());
                 }
-                self.worlds.list = items;
+                self.worlds.list = scan.list;
+                self.worlds.snapshots = scan.snapshots;
+                self.worlds.repo = scan.repo;
             }
-            Err(e) => self.worlds.error = Some(e.to_string()),
+            Err(e) => self.worlds.error = Some(e),
         }
+    }
+
+    /// 删世界：默认进回收站；回收站用不了、玩家又确认过时直接删。
+    fn start_delete_world(&mut self, world: String, permanent: bool) {
+        if self.worlds.busy {
+            return;
+        }
+        let Some(dir) = self.saves_game_dir() else {
+            return;
+        };
+        self.worlds.confirm = None;
+        self.worlds.delete_failed = None;
+        self.run_saves_task(false, move || {
+            let result = if permanent {
+                saves::delete_world_permanently(&dir, &world)
+            } else {
+                saves::delete_world(&dir, &world)
+            };
+            Msg::WorldRemoved {
+                name: world,
+                permanent,
+                result: result.map_err(|e| e.to_string()),
+            }
+        });
+    }
+
+    fn start_delete_snapshot(&mut self, world: String, id: String) {
+        if self.worlds.busy {
+            return;
+        }
+        let Some(dir) = self.saves_game_dir() else {
+            return;
+        };
+        self.worlds.confirm_backup = None;
+        self.run_saves_task(false, move || {
+            Msg::SavesDone(
+                snapshots::delete(&dir, &world, &id)
+                    .map(|()| "已删除快照".to_string())
+                    .map_err(|e| e.to_string()),
+            )
+        });
+    }
+
+    /// 在后台做一件改存档或快照仓库的事。
+    fn run_saves_task(&mut self, automatic: bool, task: impl FnOnce() -> Msg + Send + 'static) {
+        if self.worlds.busy {
+            return;
+        }
+        self.worlds.busy = true;
+        self.worlds.auto_backup_running = automatic;
+        self.worlds.notice = None;
+        self.worlds.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.worlds.rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(task());
+            ctx.request_repaint();
+        });
     }
 
     pub(crate) fn start_snapshot(&mut self, world: String) {
@@ -136,30 +232,14 @@ impl App {
     pub(crate) fn start_auto_backup(&mut self) {
         let dirs = self.auto_dirs();
         let keep = self.worlds.backup.keep;
-        self.worlds.busy = true;
-        self.worlds.auto_backup_running = true;
-        self.worlds.error = None;
-        let (tx, rx) = mpsc::channel();
-        self.worlds.rx = Some(rx);
-        std::thread::spawn(move || {
-            let mut count = 0usize;
+        self.run_saves_task(true, move || {
+            let mut batch = snapshots::Batch::default();
             for dir in dirs {
-                let Ok(worlds) = saves::worlds(&dir) else {
-                    continue;
-                };
-                for world in worlds {
-                    if snapshots::backup(&dir, &world.name).is_ok() {
-                        count += 1;
-                    }
-                }
-                let _ = snapshots::prune(&dir, keep);
+                let one = snapshots::backup_all(&dir, keep);
+                batch.done += one.done;
+                batch.failed.extend(one.failed);
             }
-            let result = if count == 0 {
-                Err("没有可备份的世界".to_string())
-            } else {
-                Ok(format!("自动备份完成：{count} 个世界"))
-            };
-            let _ = tx.send(Msg::SavesDone(result));
+            Msg::SavesDone(backup_report("自动备份完成", batch))
         });
     }
 
@@ -255,7 +335,7 @@ impl App {
         let mut new_snapshot: Option<String> = None;
         let mut restore: Option<(String, String)> = None;
         let mut chunks: Option<(String, snapshots::Snapshot)> = None;
-        let mut delete_world: Option<String> = None;
+        let mut delete_world: Option<(String, bool)> = None;
         let mut delete_snapshot: Option<(String, String)> = None;
         let mut wanted_row: Option<Row> = None;
         let version_rows: Vec<Row> = self.rows.clone();
@@ -429,7 +509,12 @@ impl App {
                         }
                         if worlds.is_empty() {
                             ui.add_space(16.0);
-                            ui.label(egui::RichText::new("还没有存档").size(13.0).color(t::sub()));
+                            let text = if self.worlds.scan.is_some() {
+                                "读取中…"
+                            } else {
+                                "还没有存档"
+                            };
+                            ui.label(egui::RichText::new(text).size(13.0).color(t::sub()));
                         } else {
                             ui.add_space(8.0);
                             ui.label(
@@ -487,6 +572,13 @@ impl App {
                         (egui::vec2(0.0, sign), transition::Spec::SUB_PANE)
                     },
                     |ui| {
+                        if self.worlds.list.is_empty() && self.worlds.scan.is_some() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(90.0);
+                                busy_spinner(ui);
+                            });
+                            return;
+                        }
                         if self.worlds.list.is_empty() {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(54.0);
@@ -620,9 +712,36 @@ impl App {
                                         {
                                             self.worlds.confirm = None;
                                         }
-                                        if danger_button(ui, "确认删除世界", 112.0, 32.0).clicked()
+                                        if ui
+                                            .add_enabled_ui(!self.worlds.busy, |ui| {
+                                                danger_button(ui, "确认删除世界", 112.0, 32.0)
+                                            })
+                                            .inner
+                                            .on_disabled_hover_text("正在处理快照，完成后再删除")
+                                            .clicked()
                                         {
-                                            delete_world = Some(world.clone());
+                                            delete_world = Some((world.clone(), false));
+                                        }
+                                    } else if self.worlds.delete_failed.as_deref()
+                                        == Some(world.as_str())
+                                    {
+                                        if motion::secondary_sized(
+                                            ui, "取消", true, 64.0, 32.0, 12.5,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.worlds.delete_failed = None;
+                                        }
+                                        if ui
+                                            .add_enabled_ui(!self.worlds.busy, |ui| {
+                                                danger_button(ui, "直接删除", 92.0, 32.0)
+                                            })
+                                            .inner
+                                            .on_hover_text("找不回来")
+                                            .on_disabled_hover_text("正在处理快照，完成后再删除")
+                                            .clicked()
+                                        {
+                                            delete_world = Some((world.clone(), true));
                                         }
                                     } else if ui
                                         .add_enabled_ui(!self.worlds.busy, |ui| {
@@ -642,7 +761,7 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if snapshots.is_empty() {
-                                    let (objects, bytes) = snapshots::repo_stats(&game_dir);
+                                    let (objects, bytes) = self.worlds.repo;
                                     if saves_empty_card(
                                         ui,
                                         objects,
@@ -716,6 +835,7 @@ impl App {
             self.worlds.selected = Some(world);
             self.worlds.confirm = None;
             self.worlds.confirm_backup = None;
+            self.worlds.delete_failed = None;
         }
         if (new_snapshot.is_some() || restore.is_some() || delete_world.is_some() || backup_all)
             && let Some(reason) =
@@ -736,6 +856,7 @@ impl App {
         if self.worlds.busy {
             backup_all = false;
             delete_world = None;
+            delete_snapshot = None;
         }
         if let Some(world) = new_snapshot {
             self.start_snapshot(world);
@@ -746,43 +867,17 @@ impl App {
         if let Some((world, snapshot)) = chunks {
             self.open_chunk_rollback(&world, &snapshot);
         }
-        if let Some(world) = delete_world {
-            match saves::delete_world(&game_dir, &world) {
-                Ok(()) => {
-                    self.worlds.notice = Some(format!("已删除存档 {world}"));
-                    self.worlds.confirm = None;
-                    self.reload_saves();
-                }
-                Err(e) => self.worlds.error = Some(e.to_string()),
-            }
+        if let Some((world, permanent)) = delete_world {
+            self.start_delete_world(world, permanent);
         }
         if let Some((world, id)) = delete_snapshot {
-            match snapshots::delete(&game_dir, &world, &id) {
-                Ok(()) => {
-                    self.worlds.confirm_backup = None;
-                    self.reload_saves();
-                }
-                Err(e) => self.worlds.error = Some(e.to_string()),
-            }
+            self.start_delete_snapshot(world, id);
         }
         if backup_all {
             let dir = game_dir.clone();
             let keep = self.worlds.backup.keep;
-            self.worlds.busy = true;
-            self.worlds.auto_backup_running = false;
-            let (tx, rx) = mpsc::channel();
-            self.worlds.rx = Some(rx);
-            std::thread::spawn(move || {
-                let mut count = 0;
-                if let Ok(worlds) = saves::worlds(&dir) {
-                    for world in worlds {
-                        if snapshots::backup(&dir, &world.name).is_ok() {
-                            count += 1;
-                        }
-                    }
-                }
-                let _ = snapshots::prune(&dir, keep);
-                let _ = tx.send(Msg::SavesDone(Ok(format!("已备份 {count} 个世界"))));
+            self.run_saves_task(false, move || {
+                Msg::SavesDone(backup_report("备份完成", snapshots::backup_all(&dir, keep)))
             });
         }
         if prune && self.worlds.busy {
@@ -1185,6 +1280,50 @@ pub(crate) fn saves_empty_card(
 }
 
 /// 存档页：世界、快照和自动备份。
+/// 存档页要显示的东西。
+pub(crate) struct SaveScan {
+    list: Vec<saves::World>,
+    snapshots: HashMap<String, Vec<snapshots::Snapshot>>,
+    /// 快照仓库的对象数和占用。
+    repo: (usize, u64),
+}
+
+fn scan_saves(dir: &std::path::Path) -> std::result::Result<SaveScan, String> {
+    let list = saves::worlds(dir).map_err(|e| e.to_string())?;
+    let snapshots = list
+        .iter()
+        .map(|world| {
+            let items = snapshots::list(dir, &world.name).unwrap_or_default();
+            (world.name.clone(), items)
+        })
+        .collect();
+    Ok(SaveScan {
+        list,
+        snapshots,
+        repo: snapshots::repo_stats(dir),
+    })
+}
+
+/// 一批快照做完给玩家看的话。有没做成的算出错。
+fn backup_report(title: &str, batch: snapshots::Batch) -> std::result::Result<String, String> {
+    if batch.failed.is_empty() {
+        return Ok(match batch.done {
+            0 => "没有可备份的世界".to_string(),
+            done => format!("{title}：{done} 个世界"),
+        });
+    }
+    let mut shown = batch.failed.iter().take(3).cloned().collect::<Vec<_>>();
+    if batch.failed.len() > shown.len() {
+        shown.push("…".into());
+    }
+    Err(format!(
+        "快照成功 {} 个，失败 {} 项：{}",
+        batch.done,
+        batch.failed.len(),
+        shown.join("；")
+    ))
+}
+
 pub(crate) struct WorldsState {
     pub(crate) row: Option<Row>,
     pub(crate) selected: Option<String>,
@@ -1192,6 +1331,11 @@ pub(crate) struct WorldsState {
     pub(crate) confirm: Option<String>,
     pub(crate) confirm_backup: Option<String>,
     pub(crate) snapshots: HashMap<String, Vec<snapshots::Snapshot>>,
+    pub(crate) repo: (usize, u64),
+    /// 正在后台读存档。
+    pub(crate) scan: Option<mpsc::Receiver<std::result::Result<SaveScan, String>>>,
+    /// 这个世界没能进回收站，正在问要不要直接删。
+    pub(crate) delete_failed: Option<String>,
     pub(crate) rx: Option<mpsc::Receiver<Msg>>,
     pub(crate) busy: bool,
     pub(crate) notice: Option<String>,

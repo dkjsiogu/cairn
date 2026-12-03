@@ -854,6 +854,9 @@ pub(crate) fn browser_launch_args(url: &str) -> [String; 2] {
 }
 
 pub(crate) fn open_url(url: &str) {
+    if !nailong_core::yggdrasil::is_web_link(url) {
+        return;
+    }
     // 不要用 `cmd /C start`：cmd 会把 URL 里的 `&` 当命令分隔符，登录链接
     // 从第一个 `&` 就被截断，微软会报 AADSTS900144（scope 丢失）。
     // rundll32 直接接收完整 URL，不经过 shell。

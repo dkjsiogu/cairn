@@ -157,6 +157,9 @@ pub fn install_assets_with(root: &Root, mc: &str, mirror: &str, sink: &Sink) -> 
         let Some(hash) = obj.get("hash").and_then(|v| v.as_str()) else {
             continue;
         };
+        if !manifest::is_asset_hash(hash) {
+            return Err(Error::Install(format!("资源索引里的哈希无效：{name}")));
+        }
         let size = obj.get("size").and_then(|v| v.as_u64());
         let dest = root.objects().join(&hash[0..2]).join(hash);
         specs.push(FileSpec {

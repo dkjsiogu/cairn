@@ -1,7 +1,7 @@
 use crate::cancel;
 use crate::error::{Error, Result, io};
 use crate::http::{FileSpec, Http, sha1_file};
-use crate::paths::Root;
+use crate::paths::{Root, temp_beside};
 use crate::progress::Sink;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ pub fn store(root: &Root, source: &Path) -> Result<String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
     }
-    let tmp = dest.with_extension(format!("part-{}", std::process::id()));
+    let tmp = temp_beside(&dest, "part");
     if std::fs::hard_link(source, &tmp).is_err() {
         std::fs::copy(source, &tmp).map_err(|e| io(source, e))?;
     }
@@ -59,7 +59,7 @@ pub fn materialize(root: &Root, sha1: &str, dest: &Path) -> Result<bool> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
     }
-    let tmp = dest.with_extension(format!("part-{}", std::process::id()));
+    let tmp = temp_beside(dest, "part");
     if std::fs::hard_link(&source, &tmp).is_err() {
         std::fs::copy(&source, &tmp).map_err(|e| io(&source, e))?;
     }

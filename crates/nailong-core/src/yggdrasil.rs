@@ -92,6 +92,12 @@ pub fn resolve(input: &str) -> Result<Server> {
     parse_server(&api, &text)
 }
 
+/// 能交给系统浏览器打开的地址。别的协议和本地路径在有些系统上会直接运行程序。
+pub fn is_web_link(link: &str) -> bool {
+    (link.starts_with("https://") || link.starts_with("http://"))
+        && !link.chars().any(|c| c.is_control())
+}
+
 /// 从接口根路径的响应读出服务器信息。
 pub fn parse_server(api: &str, text: &str) -> Result<Server> {
     let value: Value =
@@ -112,8 +118,8 @@ pub fn parse_server(api: &str, text: &str) -> Result<Server> {
         name: text_of(meta.get("serverName"))
             .filter(|n| !n.trim().is_empty())
             .unwrap_or(host),
-        homepage: text_of(meta.pointer("/links/homepage")),
-        register: text_of(meta.pointer("/links/register")),
+        homepage: text_of(meta.pointer("/links/homepage")).filter(|l| is_web_link(l)),
+        register: text_of(meta.pointer("/links/register")).filter(|l| is_web_link(l)),
         non_email_login: meta
             .get("feature.non_email_login")
             .and_then(Value::as_bool)
@@ -429,6 +435,14 @@ pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_links_are_taken_from_a_server() {
+        let text = r#"{"meta":{"links":{"homepage":"file:///etc/passwd","register":"\\\\host\\share\\a.exe"}}}"#;
+        let server = parse_server("https://example.com", text).unwrap();
+        assert_eq!(server.homepage, None);
+        assert_eq!(server.register, None);
+    }
 
     #[test]
     fn base64_round_trips() {

@@ -958,18 +958,72 @@ fn join_paths(paths: &[PathBuf]) -> String {
 }
 
 pub(crate) fn redact(s: &str) -> String {
-    // 简单脱敏：--accessToken 的值通常不会出现在游戏日志中；这里处理常见形式
     if let Some(value) = s.strip_prefix("-Dauthlibinjector.yggdrasil.prefetched=") {
         return format!(
             "-Dauthlibinjector.yggdrasil.prefetched=<服务器元数据 {} 字节>",
             value.len()
         );
     }
-    let mut out = s.to_string();
-    if let Some(pos) = out.find("accessToken=") {
-        let start = pos + "accessToken=".len();
-        out.replace_range(start..out.len().min(start + 32), "***");
+    // 游戏和 Mod 打出来的几种写法：`accessToken=x`、`accessToken: x`、
+    // `"accessToken":"x"`、`--accessToken x`、`--accessToken "x"`、`[--accessToken, x]`。
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("accessToken") {
+        let (head, mut tail) = rest.split_at(pos + "accessToken".len());
+        out.push_str(head);
+        let flag = head.ends_with("--accessToken");
+        // JSON 键名后面会先闭合引号，比如 `"accessToken":"..."`。
+        let json_key = head
+            .strip_suffix("accessToken")
+            .is_some_and(|before| before.ends_with('"') || before.ends_with('\''));
+        if json_key && let Some(quote) = tail.chars().next().filter(|&c| c == '"' || c == '\'') {
+            out.push(quote);
+            tail = &tail[quote.len_utf8()..];
+        }
+        let sep_len = if tail.starts_with(['=', ':']) {
+            let after = tail[1..].trim_start_matches([' ', '\t']);
+            tail.len() - after.len()
+        } else if flag && tail.starts_with([' ', '\t', ',']) {
+            tail.find(|c: char| !(c == ' ' || c == '\t' || c == '=' || c == ','))
+                .unwrap_or(tail.len())
+        } else if tail.starts_with([' ', '\t']) {
+            let after_ws = tail.trim_start_matches([' ', '\t']);
+            if let Some(after_op) = after_ws.strip_prefix(['=', ':']) {
+                let after = after_op.trim_start_matches([' ', '\t']);
+                tail.len() - after.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let (separator, mut tail) = tail.split_at(sep_len);
+        out.push_str(separator);
+        rest = tail;
+        if separator.is_empty() {
+            continue;
+        }
+        let quote = tail.chars().next().filter(|&c| c == '"' || c == '\'');
+        if let Some(q) = quote {
+            out.push(q);
+            tail = &tail[q.len_utf8()..];
+        }
+        let end = match quote {
+            Some(q) => tail.find(q).unwrap_or(tail.len()),
+            None => tail
+                .find(|c: char| c.is_whitespace() || "&,;'\"])}".contains(c))
+                .unwrap_or(tail.len()),
+        };
+        let value = &tail[..end];
+        // 离线账户的 `0` 不是秘密。
+        out.push_str(if value.is_empty() || value == "0" {
+            value
+        } else {
+            "***"
+        });
+        rest = &tail[end..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -1343,6 +1397,48 @@ mod tests {
         assert!(lines[3].ends_with("last line"));
         assert!(window.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_whole_token_is_hidden_however_it_is_written() {
+        let token = "T".repeat(200);
+        assert_eq!(redact(&format!("accessToken={token}")), "accessToken=***");
+        assert_eq!(
+            redact(&format!("a --accessToken {token} --demo")),
+            "a --accessToken *** --demo"
+        );
+        assert_eq!(
+            redact(&format!("[--accessToken, {token}, --x]")),
+            "[--accessToken, ***, --x]"
+        );
+        assert_eq!(
+            redact(&format!("?accessToken={token}&a=1 accessToken={token}")),
+            "?accessToken=***&a=1 accessToken=***"
+        );
+        assert_eq!(
+            redact("accessToken=a中文中文中文中文中文中文"),
+            "accessToken=***"
+        );
+        assert_eq!(
+            redact(&format!("--accessToken \"{token}\" --demo")),
+            "--accessToken \"***\" --demo"
+        );
+        assert_eq!(
+            redact(&format!("accessToken='{token}'")),
+            "accessToken='***'"
+        );
+        assert_eq!(
+            redact(&format!("{{\"accessToken\":\"{token}\",\"x\":1}}")),
+            "{\"accessToken\":\"***\",\"x\":1}"
+        );
+        assert_eq!(redact(&format!("accessToken: {token}")), "accessToken: ***");
+        assert_eq!(
+            redact(&format!("--accessToken\t{token}")),
+            "--accessToken\t***"
+        );
+        assert_eq!(redact("--accessToken 0"), "--accessToken 0");
+        assert_eq!(redact("{\"accessToken\":\"0\"}"), "{\"accessToken\":\"0\"}");
+        assert_eq!(redact("accessToken is missing"), "accessToken is missing");
     }
 
     #[test]

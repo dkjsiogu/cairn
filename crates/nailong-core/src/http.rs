@@ -1,5 +1,6 @@
 use crate::cancel;
 use crate::error::{Error, Result, io};
+use crate::paths::{beside, temp_beside};
 use crate::progress::{Progress, Sink};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -453,7 +454,7 @@ impl Http {
         }
         cancel::check()?;
 
-        let merged = dest.with_extension(format!("merged-{}", std::process::id()));
+        let merged = temp_beside(dest, "merged");
         let mut out = File::create(&merged).map_err(|e| io(&merged, e))?;
         for index in 0..SEGMENT_COUNT {
             let part = segment_path(dest, index);
@@ -670,7 +671,7 @@ impl Http {
                 "文件大小不符: 期望 {expected}, 实际 {actual} ({url})"
             )));
         }
-        let tmp = dest.with_extension(format!("part-{}", std::process::id()));
+        let tmp = temp_beside(dest, "part");
         let mut file = File::create(&tmp).map_err(|e| io(&tmp, e))?;
         let mut hasher = Sha1::new();
         let mut reader = resp;
@@ -797,7 +798,7 @@ impl Http {
 }
 
 fn segment_path(dest: &Path, index: u64) -> PathBuf {
-    dest.with_extension(format!("dlpart-{index}"))
+    beside(dest, &format!("dlpart-{index}"))
 }
 
 fn cleanup_parts(dest: &Path) {
@@ -1316,16 +1317,67 @@ mod tests {
         assert!(matches!(error, Error::Cancelled));
     }
 
+    /// 同一个文件夹里主名相同的两个文件同时下载，内容不能串。
+    #[test]
+    fn files_sharing_a_stem_download_side_by_side() {
+        use std::io::{Read, Write};
+        const N: usize = 40_000;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap();
+                    let a = buf[..n].starts_with(b"GET /java.exe");
+                    let body = vec![if a { b'A' } else { b'B' }; N];
+                    // 两个请求错开发送，让两边的临时文件同时开着。
+                    let (before, between) = if a { (0, 300) } else { (100, 600) };
+                    std::thread::sleep(Duration::from_millis(before));
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {N}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body[..N / 2]);
+                    std::thread::sleep(Duration::from_millis(between));
+                    let _ = stream.write_all(&body[N / 2..]);
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("cairn-stem-{}", std::process::id()));
+        let spec = |name: &str, byte: u8| FileSpec {
+            url: format!("http://127.0.0.1:{port}/{name}"),
+            dest: dir.join(name),
+            sha1: Some(hex(&Sha1::digest(vec![byte; N]))),
+            size: Some(N as u64),
+            verify_existing: true,
+            label: None,
+        };
+        let sink: Sink = Arc::new(|_| {});
+        Http::new("official")
+            .unwrap()
+            .download_many_with(
+                vec![spec("java.exe", b'A'), spec("java.dll", b'B')],
+                "t",
+                &sink,
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join("java.exe")).unwrap(), vec![b'A'; N]);
+        assert_eq!(std::fs::read(dir.join("java.dll")).unwrap(), vec![b'B'; N]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn segment_parts_have_stable_names() {
         let dest = Path::new("/tmp/example/client.jar");
         assert_eq!(
             segment_path(dest, 0),
-            Path::new("/tmp/example/client.dlpart-0")
+            Path::new("/tmp/example/client.jar.dlpart-0")
         );
         assert_eq!(
             segment_path(dest, 3),
-            Path::new("/tmp/example/client.dlpart-3")
+            Path::new("/tmp/example/client.jar.dlpart-3")
         );
     }
 }

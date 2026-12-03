@@ -22,8 +22,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 格式、Clippy、测试（Linux 和 Windows）都过了才构建。
+  test:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   linux:
     name: Linux deb
+    needs: [test]
     runs-on: ubuntu-24.04
     env:
       # Optional project key; empty until the CurseForge application is approved.
@@ -66,6 +72,7 @@ jobs:
 
   windows:
     name: Windows exe
+    needs: [test]
     runs-on: windows-latest
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}

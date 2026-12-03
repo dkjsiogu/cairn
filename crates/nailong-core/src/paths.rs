@@ -20,6 +20,16 @@ fn data_home(base: &Path) -> PathBuf {
     new
 }
 
+/// 版本文件、整合包里写的名字：只能是一个非空文件或文件夹名，拼到某个目录后面出不去。
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// 版本文件里写的相对路径：用 `/` 分开，每一段都是普通名字。
+pub fn is_inside_path(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0']) && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
 #[derive(Debug, Clone)]
 pub struct Root {
     dir: PathBuf,
@@ -221,21 +231,50 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-fn atomic_tmp_path(path: &Path) -> PathBuf {
+/// `path` 旁边的临时文件，每次都不一样。后缀接在完整文件名后面：换掉扩展名的话，
+/// `java.exe` 和 `java.dll` 会撞到同一个临时文件上。
+pub(crate) fn temp_beside(path: &Path, tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    beside(path, &format!("{tag}-{}-{seq}", std::process::id()))
+}
+
+/// `path` 的完整文件名后面接 `.suffix`。
+pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".tmp-{}-{seq}", std::process::id()));
+    name.push(".");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
+/// 先写临时文件、落盘，再换上：中途出错或断电，原来的文件还在。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, bytes, true)
+}
+
+/// 同样整个换上，但不等落盘。给频繁改写、丢了也能重来的状态文件用。
+pub(crate) fn write_volatile(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, bytes, false)
+}
+
+fn replace_file(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
     }
-    let tmp = atomic_tmp_path(path);
-    std::fs::write(&tmp, bytes).map_err(|e| io(&tmp, e))?;
+    let tmp = temp_beside(path, "tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+        Ok(())
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(&tmp, e));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io(path, e)
@@ -252,7 +291,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         }
-        let tmp = atomic_tmp_path(path);
+        let tmp = temp_beside(path, "tmp");
         let write_result = (|| -> std::io::Result<()> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -260,7 +299,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
                 .mode(0o600)
                 .open(&tmp)?;
             file.write_all(bytes)?;
-            file.flush()?;
+            file.sync_all()?;
             // 兜底确保最终权限是 0600，即使 umask 更严格以外的情况也不放宽。
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
             Ok(())
@@ -482,8 +521,8 @@ mod root_tests {
         std::fs::create_dir_all(&base).unwrap();
 
         // 同主名不同后缀的临时文件名互相独立。
-        let a = atomic_tmp_path(&base.join("1.21.1.json"));
-        let b = atomic_tmp_path(&base.join("1.21.1.jar"));
+        let a = temp_beside(&base.join("1.21.1.json"), "tmp");
+        let b = temp_beside(&base.join("1.21.1.jar"), "tmp");
         assert_ne!(a, b);
         assert!(
             a.file_name()

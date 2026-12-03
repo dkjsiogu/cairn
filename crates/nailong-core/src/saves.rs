@@ -43,6 +43,9 @@ fn safe_name(name: &str) -> Result<&str> {
     }
 }
 
+/// 整份恢复时的临时文件夹名开头。恢复到一半被强制结束会留下，不算世界。
+pub(crate) const PART_PREFIX: &str = ".cairn-part-";
+
 pub fn worlds(game_dir: &Path) -> Result<Vec<World>> {
     let dir = saves_dir(game_dir);
     let mut out = Vec::new();
@@ -55,6 +58,9 @@ pub fn worlds(game_dir: &Path) -> Result<Vec<World>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(PART_PREFIX) {
+            continue;
+        }
         let (size, modified) = dir_stats(&path)?;
         out.push(World {
             name,
@@ -66,13 +72,24 @@ pub fn worlds(game_dir: &Path) -> Result<Vec<World>> {
     Ok(out)
 }
 
+/// 删掉一个世界：整个文件夹移到回收站。
 pub fn delete_world(game_dir: &Path, name: &str) -> Result<()> {
+    crate::paths::to_trash(&world_dir(game_dir, name)?)
+}
+
+/// 直接删掉，找不回来。只在回收站用不了、玩家又确认过时用。
+pub fn delete_world_permanently(game_dir: &Path, name: &str) -> Result<()> {
+    let dir = world_dir(game_dir, name)?;
+    fs::remove_dir_all(&dir).map_err(|e| crate::error::io(&dir, e))
+}
+
+fn world_dir(game_dir: &Path, name: &str) -> Result<PathBuf> {
     let name = safe_name(name)?;
     let dir = saves_dir(game_dir).join(name);
     if !dir.join("level.dat").is_file() {
         return Err(Error::Plain(format!("找不到存档: {name}")));
     }
-    fs::remove_dir_all(&dir).map_err(|e| crate::error::io(&dir, e))
+    Ok(dir)
 }
 
 pub fn backup_world(game_dir: &Path, name: &str) -> Result<PathBuf> {
