@@ -8,7 +8,7 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 
 [简体中文](README.md) | **English**
 
-> Current version: **0.50.0** (preview) · [Changelog](CHANGELOG.md)
+> Current version: **0.50.1** (preview) · [Changelog](CHANGELOG.md)
 
 ## Why Cairn
 
@@ -87,9 +87,9 @@ Vanilla, Fabric, Forge and NeoForge. The interface is in Chinese.
 | Platform | File | Size | Requirements |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | ~9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.50.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.0_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
 | Server edition · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | ~9 MB | Windows 10/11, untested on real machines |
-| Server edition · Linux x64 (deb) | [cairn-server_0.50.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.0_amd64.deb) | ~3.8 MB | Same as above |
+| Server edition · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | ~3.8 MB | Same as above |
 
 Checksums: [SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS) (Cairn can download Mojang's Java runtime automatically if none is installed).
 
@@ -112,7 +112,7 @@ sudo apt update && sudo apt install cairn
 Or install the `.deb` directly (adds the same apt source and replaces `nailong`):
 
 ```bash
-sudo apt install ./cairn_0.50.0_amd64.deb
+sudo apt install ./cairn_0.50.1_amd64.deb
 ```
 
 Default data lives in `~/.local/share/cairn/.minecraft` (override with `--root` or in Settings). To disable system background upgrades: `sudo rm /etc/apt/apt.conf.d/52cairn-auto-update`. Uninstall: `sudo apt remove cairn`.

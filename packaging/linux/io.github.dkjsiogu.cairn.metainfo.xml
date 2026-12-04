@@ -28,6 +28,11 @@
   <url type="bugtracker">https://github.com/dkjsiogu/cairn/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.50.1" date="2026-12-04">
+      <description>
+        <p>Security fixes: paths in modpack version files can no longer write outside the data folder, links from login servers only open web addresses, and access tokens are fully hidden in logs. World snapshots are safer with two launchers open or a failed restore, backup failures are shown, deleted worlds go to the trash, and the saves page loads in the background. Release builds are now optimised for speed.</p>
+      </description>
+    </release>
     <release version="0.50.0" date="2026-12-02">
       <description>
         <p>Modpack upgrades: install a newer version of a modpack over the old one. Worlds, settings and mods you added are kept, config files are merged key by key, and anything unclear is listed for you to choose. When the Minecraft version changes, the new version is installed beside the old one. A restore point and world snapshots are taken first.</p>
