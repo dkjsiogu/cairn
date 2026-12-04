@@ -14,7 +14,7 @@
 
 **装得干净，坏了能救。** Cairn 是登山者叠在路边的石堆——它不帮你走路，只标出回去的路。
 
-- **原生轻量**：Rust + egui 编写，不跑在 JVM 上；Windows 单文件约 9 MB，Linux deb 约 3.7 MB。
+- **原生轻量**：Rust + egui 编写，不跑在 JVM 上；Windows 单文件约 14 MB，Linux deb 约 5.6 MB。
 - **过程可见、中断可补**：安装拆成清晰阶段，中途取消或断网后重新开始只补缺失部分；Forge / NeoForge 直接运行客户端 processor，不留完整安装器。
 - **改动可退、存档细到区块**：Mod/配置/加载器变更前自动建恢复点；世界存档走 git 式块级与区块级快照，能只回档出事的那几块区块。
 - **一版本一文件夹**：每个版本独立存放在 `versions/<名字>/`，互不依赖，删掉移入回收站；也兼容直接切换使用 PCL / HMCL / 官方启动器的 `.minecraft`。
@@ -88,10 +88,10 @@
 
 | 平台 | 文件 | 大小 | 要求 |
 |---|---|---:|---|
-| Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | 约 9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | 约 3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
-| 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 9 MB | Windows 10/11，未实机测试 |
-| 服务器版 · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | 约 3.8 MB | 同上 |
+| Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | 约 14 MB | Windows 10/11 |
+| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | 约 5.6 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 11 MB | Windows 10/11，未实机测试 |
+| 服务器版 · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | 约 4.7 MB | 同上 |
 
 校验值：[SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS)（缺少 Java 时启动器可自动下载官方运行时）。
 

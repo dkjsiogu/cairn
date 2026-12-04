@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/dkjsiogu/cairn?label=release)](https://github.com/dkjsiogu/cairn/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-A small, native Minecraft: Java Edition launcher written in Rust (formerly nailong before 0.37). Ships as a single executable on Windows (~9 MB) and a single `.deb` on Linux (~3.7 MB), with no bundled Java runtime and 0% idle CPU.
+A small, native Minecraft: Java Edition launcher written in Rust (formerly nailong before 0.37). Ships as a single executable on Windows (~14 MB) and a single `.deb` on Linux (~5.6 MB), with no bundled Java runtime and 0% idle CPU.
 
 [简体中文](README.md) | **English**
 
@@ -86,10 +86,10 @@ Vanilla, Fabric, Forge and NeoForge. The interface is in Chinese.
 
 | Platform | File | Size | Requirements |
 |---|---|---:|---|
-| Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | ~9 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | ~3.7 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
-| Server edition · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | ~9 MB | Windows 10/11, untested on real machines |
-| Server edition · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | ~3.8 MB | Same as above |
+| Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | ~14 MB | Windows 10/11 |
+| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | ~5.6 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Server edition · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | ~11 MB | Windows 10/11, untested on real machines |
+| Server edition · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | ~4.7 MB | Same as above |
 
 Checksums: [SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS) (Cairn can download Mojang's Java runtime automatically if none is installed).
 
