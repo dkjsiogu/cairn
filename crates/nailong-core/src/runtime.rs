@@ -408,10 +408,17 @@ mod tests {
         let staging =
             std::env::temp_dir().join(format!("cairn-runtime-{}-{n}", std::process::id()));
         std::fs::create_dir_all(staging.join("bin")).unwrap();
+        // `java_in` 在 Windows 上找的是 java.exe。
+        let java = if cfg!(windows) {
+            "bin/java.exe"
+        } else {
+            "bin/java"
+        };
+        let packed_name = format!("{java}.lzma");
         let content = b"#!/bin/sh\necho java\n".repeat(20);
         let mut packed = Vec::new();
         lzma_rs::lzma_compress(&mut &content[..], &mut packed).unwrap();
-        std::fs::File::create(staging.join("bin/java.lzma"))
+        std::fs::File::create(staging.join(&packed_name))
             .unwrap()
             .write_all(&packed)
             .unwrap();
@@ -420,7 +427,7 @@ mod tests {
         let files = vec![
             Entry::Dir("bin".into()),
             Entry::File {
-                path: "bin/java".into(),
+                path: java.into(),
                 executable: true,
                 raw: (raw_sha1, content.len() as u64, String::new()),
                 lzma: Some(("x".into(), packed.len() as u64, String::new())),
@@ -431,12 +438,12 @@ mod tests {
             },
         ];
         finish(&staging, &files, &crate::progress::noop()).unwrap();
-        assert_eq!(std::fs::read(staging.join("bin/java")).unwrap(), content);
-        assert!(!staging.join("bin/java.lzma").exists());
+        assert_eq!(std::fs::read(staging.join(java)).unwrap(), content);
+        assert!(!staging.join(&packed_name).exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(staging.join("bin/java"))
+            let mode = std::fs::metadata(staging.join(java))
                 .unwrap()
                 .permissions()
                 .mode();
@@ -448,12 +455,12 @@ mod tests {
         if let Entry::File { raw, .. } = &mut bad[1] {
             raw.0 = "0000".into();
         }
-        std::fs::File::create(staging.join("bin/java.lzma"))
+        std::fs::File::create(staging.join(&packed_name))
             .unwrap()
             .write_all(&packed)
             .unwrap();
         assert!(finish(&staging, &bad, &crate::progress::noop()).is_err());
-        assert_eq!(java_in(&staging), Some(staging.join("bin/java")));
+        assert_eq!(java_in(&staging), Some(staging.join(java)));
         let _ = std::fs::remove_dir_all(&staging);
     }
 }

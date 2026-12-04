@@ -832,12 +832,12 @@ pub fn library_specs_for(
         if !lib.allowed(ctx) {
             continue;
         }
-        if let Some((_cl, a)) = lib.native_artifact(ctx) {
-            out.extend(spec_from_artifact(root, lib, &a));
+        if let Some((classifier, a)) = lib.native_artifact(ctx) {
+            out.extend(spec_from_artifact(root, lib, &a, Some(&classifier)));
             continue;
         }
         if let Some((_path, a)) = lib.artifact() {
-            out.extend(spec_from_artifact(root, lib, &a));
+            out.extend(spec_from_artifact(root, lib, &a, None));
             continue;
         }
         if let Ok(c) = Coord::parse(&lib.name) {
@@ -863,12 +863,32 @@ pub fn library_specs_for(
     out
 }
 
+/// 库名里的坐标。原生库带上这个系统的 classifier。
+fn library_coord(lib: &Library, classifier: Option<&str>) -> Option<Coord> {
+    let mut coord = Coord::parse(&lib.name).ok()?;
+    if let Some(classifier) = classifier {
+        coord.classifier = Some(classifier.to_string());
+    }
+    Some(coord)
+}
+
+/// 这个文件放在 `libraries/` 下的哪里：版本文件写了路径就用它，没写按坐标算。
+/// 下载和启动都从这里问，两边找的是同一个文件。
+fn artifact_path(lib: &Library, a: &Artifact, classifier: Option<&str>) -> Option<PathBuf> {
+    match a.path.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => library_coord(lib, classifier).map(|c| c.rel_path()),
+    }
+}
+
 /// 没写路径、库名又读不懂的，不知道该放哪，不下。
-fn spec_from_artifact(root: &Root, lib: &Library, a: &Artifact) -> Option<crate::http::FileSpec> {
-    let path = match a.path.as_deref().filter(|p| !p.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => Coord::parse(&lib.name).ok()?.rel_path(),
-    };
+fn spec_from_artifact(
+    root: &Root,
+    lib: &Library,
+    a: &Artifact,
+    classifier: Option<&str>,
+) -> Option<crate::http::FileSpec> {
+    let path = artifact_path(lib, a, classifier)?;
     let url = if a.url.is_empty() {
         // Processor outputs (Forge/NeoForge patched client) have no URL;
         // the processor engine creates the file locally.
@@ -880,9 +900,9 @@ fn spec_from_artifact(root: &Root, lib: &Library, a: &Artifact) -> Option<crate:
             .url
             .clone()
             .unwrap_or_else(|| "https://libraries.minecraft.net/".into());
-        Coord::parse(&lib.name)
+        library_coord(lib, classifier)
             .map(|c| c.url(&base))
-            .unwrap_or_else(|_| a.url.clone())
+            .unwrap_or_else(|| a.url.clone())
     };
     Some(crate::http::FileSpec {
         url,
@@ -928,17 +948,9 @@ pub fn native_jars(root: &Root, resolved: &Resolved, ctx: &Context) -> Vec<PathB
         if !lib.allowed(ctx) {
             continue;
         }
-        if let Some((cl, a)) = lib.native_artifact(ctx) {
-            let path = match a.path.as_deref().filter(|p| !p.is_empty()) {
-                Some(path) => PathBuf::from(path),
-                None => match Coord::parse(&lib.name) {
-                    Ok(mut coord) => {
-                        coord.classifier = Some(cl);
-                        coord.rel_path()
-                    }
-                    Err(_) => continue,
-                },
-            };
+        if let Some((classifier, a)) = lib.native_artifact(ctx)
+            && let Some(path) = artifact_path(lib, &a, Some(&classifier))
+        {
             let p = root.libraries().join(path);
             if p.is_file() {
                 out.push(p);
@@ -1111,6 +1123,53 @@ mod tests {
     }
 
     #[test]
+    fn natives_without_a_path_are_downloaded_where_launch_looks() {
+        let dir =
+            std::env::temp_dir().join(format!("cairn-natives-{}", uuid::Uuid::new_v4().simple()));
+        let root = Root::new(&dir);
+        let lib: Library = serde_json::from_value(serde_json::json!({
+            "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4",
+            "natives": {"linux": "natives-linux"},
+            "downloads": {
+                "classifiers": {
+                    "natives-linux": {"url": "natives"}
+                }
+            }
+        }))
+        .unwrap();
+        let specs = library_specs_for(&root, std::slice::from_ref(&lib), &linux());
+        assert_eq!(specs.len(), 1);
+        let file = "lwjgl-platform-2.9.4-natives-linux.jar";
+        assert!(specs[0].dest.ends_with(file), "{:?}", specs[0].dest);
+        assert!(specs[0].url.ends_with(file), "{}", specs[0].url);
+        std::fs::create_dir_all(specs[0].dest.parent().unwrap()).unwrap();
+        std::fs::write(&specs[0].dest, b"jar").unwrap();
+        let resolved = resolved_with(&root, lib);
+        assert_eq!(
+            native_jars(&root, &resolved, &linux()),
+            vec![specs[0].dest.clone()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn resolved_with(root: &Root, lib: Library) -> Resolved {
+        Resolved {
+            id: "x".into(),
+            main_class: "Main".into(),
+            client_jar: root.client_jar("x"),
+            client_jar_id: "x".into(),
+            asset_index: None,
+            libraries: vec![lib],
+            arguments: Arguments::default(),
+            legacy_arguments: None,
+            java_major: None,
+            java_component: None,
+            logging: None,
+            chain: vec!["x".into()],
+        }
+    }
+
+    #[test]
     fn native_jars_skip_empty_paths_instead_of_returning_libraries_dir() {
         let dir =
             std::env::temp_dir().join(format!("cairn-natives-{}", uuid::Uuid::new_v4().simple()));
@@ -1126,20 +1185,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let resolved = Resolved {
-            id: "x".into(),
-            main_class: "Main".into(),
-            client_jar: root.client_jar("x"),
-            client_jar_id: "x".into(),
-            asset_index: None,
-            libraries: vec![lib],
-            arguments: Arguments::default(),
-            legacy_arguments: None,
-            java_major: None,
-            java_component: None,
-            logging: None,
-            chain: vec!["x".into()],
-        };
+        let resolved = resolved_with(&root, lib);
         assert!(native_jars(&root, &resolved, &linux()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

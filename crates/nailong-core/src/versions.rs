@@ -1018,11 +1018,18 @@ mod tests {
             br#"{"usesGlobal":false,"gameDirType":1}"#,
         );
         assert_eq!(game_dir(&root, "hmcl"), root.version_dir("hmcl"));
+        // Windows 上没有盘符的路径不算绝对路径。
+        let custom = if cfg!(windows) {
+            "C:/opt/games/mc"
+        } else {
+            "/opt/games/mc"
+        };
+        let settings = format!(r#"{{"usesGlobal":false,"gameDirType":2,"gameDir":"{custom}"}}"#);
         write(
             &root.version_dir("hmcl").join("hmclversion.cfg"),
-            br#"{"usesGlobal":false,"gameDirType":2,"gameDir":"/opt/games/mc"}"#,
+            settings.as_bytes(),
         );
-        assert_eq!(game_dir(&root, "hmcl"), PathBuf::from("/opt/games/mc"));
+        assert_eq!(game_dir(&root, "hmcl"), PathBuf::from(custom));
         let _ = std::fs::remove_dir_all(root.dir());
     }
 
