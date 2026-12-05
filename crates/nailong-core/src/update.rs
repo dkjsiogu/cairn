@@ -68,7 +68,7 @@ fn parse_release(value: &Value) -> Option<Release> {
 }
 
 /// 国内镜像上的最新版本清单，和 GitHub 接口返回的形状一样，文件地址换成了镜像的。
-const MIRROR_LATEST: &str = "https://dl.dkjsiogu.cn/cairn/latest.json";
+const MIRROR_LATEST: &str = "https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/latest.json";
 
 /// 最新的正式版。先问国内镜像（国内连 GitHub 下载慢），镜像连不上或者读不懂再问 GitHub。
 /// 下载的文件照样按 SHA256SUMS 校验，镜像只是换了个下载地址。
