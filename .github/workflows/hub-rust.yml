@@ -1,0 +1,33 @@
+# 由 dev-build-hub 的 tools/onboard.sh 生成（2026-12-07）
+name: rust (dev-build-hub)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 是否执行满血 fat-LTO release 构建并上传产物
+        type: boolean
+        default: false
+
+concurrency:
+  group: hub-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-rust.yml@v1
+    with:
+      project-path: '.'
+      toolchain: 'stable'
+      apt-packages: 'build-essential pkg-config libgl1-mesa-dev libegl1-mesa-dev libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev'
+      cargo-commands: |
+        cargo test --workspace --locked --no-fail-fast
+        ${{ inputs.release && 'cargo build --workspace --locked --release' || 'cargo clippy --all-targets --locked -- -D warnings' }}
+      release-optimize: true
+      upload-artifacts: ${{ inputs.release || false }}
+      artifact-path: 'target/release/*'
+      artifact-name: 'nailongmc-release'
+    secrets: inherit
