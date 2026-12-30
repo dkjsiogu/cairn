@@ -135,7 +135,7 @@ impl Data {
         write_atomic_private(&self.registry(), &bytes)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn save(&self, servers: &[Server]) -> Result<()> {
         crate::lock::with_file_lock(&self.lock_path(), || self.save_unlocked(servers))
     }

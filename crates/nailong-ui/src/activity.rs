@@ -284,7 +284,7 @@ impl Activity {
         let overall = self.overall()? as f64;
         let elapsed = self.started.elapsed().as_secs_f64();
         ((0.03..1.0).contains(&overall) && elapsed >= 2.0)
-            .then(|| elapsed * (1.0 - overall) / overall)
+            .then_some(elapsed * (1.0 - overall) / overall)
     }
 
     /// 下载源的名字：玩家认得的是「Mojang 官方」「BMCLAPI 镜像」，不是主机名。
