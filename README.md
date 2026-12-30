@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-> 当前版本：**0.50.1**（预览版） · [完整更新日志](CHANGELOG.md)
+> 当前版本：**0.51.0**（预览版） · [完整更新日志](CHANGELOG.md)
 
 ## 为什么是 Cairn
 
@@ -41,7 +41,7 @@
 - **高速下载与镜像回退**：大文件 4 段 Range 并行续传；官方连不上自动切换 [BMCLAPI](https://bmclapidoc.bangbang93.com/)（游戏/加载器）与 [MCIM](https://github.com/mcmod-info-mirror)（Modrinth/CurseForge 接口），设置可选「官方优先 / 镜像优先」，密钥不发给镜像，下载后一律按官方哈希校验。详见 [24](docs/design/24-download-sources.md)。
 - **自动 Java 与参数预览**：缺合适 Java 时启动或安装加载器前自动下载 Mojang 官方运行时（优先 LZMA 压缩版、逐文件 SHA-1 校验）；启动台展示当前版本的 Java / 内存 / GC / 分辨率，可按版本覆写并复制完整命令行。
 - **科学 JVM 调参**：默认「自动」内存 + 调优 G1/分代 ZGC；内置 7 KB 合成基准（`cairn-cli bench`）免开窗口对比本机各 Java 下的 G1 与 ZGC，并从每局真实 GC 日志学习常驻堆。详见 [19](docs/design/19-jvm-tuning.md)、[20](docs/design/20-tuning-benchmark.md)。
-- **游玩体验**：游戏运行不锁启动器，支持多版本并行运行、侧栏状态查看与一键「结束游戏」；1.20+ 支持「进入」直达世界；`Ctrl+K` 全局命令面板；`Ctrl+L` 日志窗口自动诊断常见缺前置/崩溃原因。
+- **游玩体验**：游戏运行不锁启动器，支持同版本不同账户多开与多版本并行运行、按版本记住常用账户、侧栏会话管理与一键「结束游戏」；1.20+ 支持「进入」直达世界或常用服务器；`Ctrl+K` 全局命令面板；`Ctrl+L` 日志窗口支持多会话切换与缺前置一键检索。
 
 ### 坏了能救
 
@@ -89,11 +89,11 @@
 | 平台 | 文件 | 大小 | 要求 |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | 约 14 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | 约 5.6 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.51.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.51.0_amd64.deb) | 约 5.6 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
 | 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 11 MB | Windows 10/11，未实机测试 |
-| 服务器版 · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | 约 4.7 MB | 同上 |
+| 服务器版 · Linux x64 (deb) | [cairn-server_0.51.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.51.0_amd64.deb) | 约 4.7 MB | 同上 |
 
-国内镜像（OBS 直出，与自动更新同源，校验值同上）：[cairn.exe](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.50.1/cairn.exe) · [cairn_0.50.1_amd64.deb](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.50.1/cairn_0.50.1_amd64.deb) · [cairn-server.exe](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.50.1/cairn-server.exe) · [cairn-server_0.50.1_amd64.deb](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.50.1/cairn-server_0.50.1_amd64.deb)
+国内镜像（OBS 直出，与自动更新同源，校验值同上）：[cairn.exe](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn.exe) · [cairn_0.51.0_amd64.deb](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn_0.51.0_amd64.deb) · [cairn-server.exe](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn-server.exe) · [cairn-server_0.51.0_amd64.deb](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn-server_0.51.0_amd64.deb)
 
 校验值：[SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS)（缺少 Java 时启动器可自动下载官方运行时）。
 
@@ -116,7 +116,7 @@ sudo apt update && sudo apt install cairn
 或直接安装 `.deb`（会自动添加上述 apt 源，并替换旧的 `nailong` 包）：
 
 ```bash
-sudo apt install ./cairn_0.50.1_amd64.deb
+sudo apt install ./cairn_0.51.0_amd64.deb
 ```
 
 服务器版加好源后 `sudo apt install cairn-server`，或直接装 `cairn-server_*.deb`（单独装 deb 不会自动加源）。

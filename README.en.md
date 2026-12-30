@@ -8,7 +8,7 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 
 [简体中文](README.md) | **English**
 
-> Current version: **0.50.1** (preview) · [Changelog](CHANGELOG.md)
+> Current version: **0.51.0** (preview) · [Changelog](CHANGELOG.md)
 
 ## Why Cairn
 
@@ -39,7 +39,7 @@ A small, native Minecraft: Java Edition launcher written in Rust (formerly nailo
 - **Resilient downloads**: 4-way ranged downloads for large files; automatic fallback to [BMCLAPI](https://bmclapidoc.bangbang93.com/) (game/loaders) and [MCIM](https://github.com/mcmod-info-mirror) (Modrinth/CurseForge APIs) when official hosts fail, with API keys stripped on mirrors and official hashes always verified.
 - **Automatic Java & preview**: downloads Mojang's official Java runtime (LZMA-compressed, SHA-1 verified) on demand when no compatible Java is found; per-version Java, heap, GC, resolution and flags with a copyable command-line preview.
 - **Measured JVM tuning**: automatic heap sizing plus tuned G1 / generational ZGC; a built-in 7 KB synthetic Java benchmark (`cairn-cli bench`) compares G1 vs ZGC per Java 21+ runtime without opening a game window, while real session GC logs teach Auto mode how much live data your world actually uses.
-- **Play-friendly**: running games never lock the launcher; multiple versions can run side by side with sidebar session tracking and a Stop button; 1.20+ Quick Play directly into a world; `Ctrl+K` command palette; `Ctrl+L` log viewer with automatic crash/missing-mod hints.
+- **Play-friendly**: running games never lock the launcher; launch multiple accounts on the same version (including temporary offline names) or different versions side by side with per-version preferred accounts, sidebar session management and Stop buttons; 1.20+ Quick Play directly into a world or saved server; `Ctrl+K` command palette; multi-session `Ctrl+L` log viewer with crash hints and one-click missing-mod search.
 
 ### Recoverable mistakes
 
@@ -87,9 +87,9 @@ Vanilla, Fabric, Forge and NeoForge. The interface is in Chinese.
 | Platform | File | Size | Requirements |
 |---|---|---:|---|
 | Windows x64 | [cairn.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn.exe) | ~14 MB | Windows 10/11 |
-| Linux x64 (deb) | [cairn_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.50.1_amd64.deb) | ~5.6 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
+| Linux x64 (deb) | [cairn_0.51.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn_0.51.0_amd64.deb) | ~5.6 MB | Ubuntu 24.04+ / glibc ≥ 2.39 |
 | Server edition · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | ~11 MB | Windows 10/11, untested on real machines |
-| Server edition · Linux x64 (deb) | [cairn-server_0.50.1_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.50.1_amd64.deb) | ~4.7 MB | Same as above |
+| Server edition · Linux x64 (deb) | [cairn-server_0.51.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.51.0_amd64.deb) | ~4.7 MB | Same as above |
 
 Checksums: [SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS) (Cairn can download Mojang's Java runtime automatically if none is installed).
 
@@ -112,7 +112,7 @@ sudo apt update && sudo apt install cairn
 Or install the `.deb` directly (adds the same apt source and replaces `nailong`):
 
 ```bash
-sudo apt install ./cairn_0.50.1_amd64.deb
+sudo apt install ./cairn_0.51.0_amd64.deb
 ```
 
 Default data lives in `~/.local/share/cairn/.minecraft` (override with `--root` or in Settings). To disable system background upgrades: `sudo rm /etc/apt/apt.conf.d/52cairn-auto-update`. Uninstall: `sudo apt remove cairn`.
