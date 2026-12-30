@@ -185,12 +185,70 @@ pub fn is_locked(lock_path: &Path) -> bool {
     is_exclusively_blocked(lock_path)
 }
 
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 规范化可能尚未创建的路径：先尝试整体 `canonical`，若不存在则向上找到最深的已存在祖先做
+/// `canonical` 再拼回剩余段，确保 Windows 8.3 短路径（如 `RUNNER~1`）或符号链接祖先在目录/文件
+/// 创建前后算出完全一致的规范路径。
+fn canonicalize_deepest(path: &Path) -> PathBuf {
+    let abs = crate::paths::absolute(path);
+    if let Ok(real) = crate::paths::canonical(&abs) {
+        return real;
+    }
+    let clean = lexical_clean(&abs);
+    if let Ok(real) = crate::paths::canonical(&clean) {
+        return real;
+    }
+    let mut tail = Vec::new();
+    let mut cur = clean.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if let Ok(real_parent) = crate::paths::canonical(parent) {
+            let mut out = real_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    clean
+}
+
 /// 规范化路径并生成无特殊字符的短文件名哈希键（Windows 下做大小写折叠）。
 pub fn path_identity_key(path: &Path) -> String {
-    let normalized = crate::paths::canonical(path).unwrap_or_else(|_| crate::paths::absolute(path));
+    let normalized = canonicalize_deepest(path);
     let mut text = normalized.to_string_lossy().into_owned();
     if cfg!(windows) {
         text = text.replace('/', "\\").to_lowercase();
+        while text.len() > 3 && text.ends_with('\\') {
+            text.pop();
+        }
+    } else {
+        while text.len() > 1 && text.ends_with('/') {
+            text.pop();
+        }
     }
     let digest = Sha1::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -358,6 +416,32 @@ mod tests {
         assert_eq!(ka, kb);
         assert_eq!(ka.len(), 40);
         assert!(ka.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // 目标尚未创建时，必须与创建后算出完全相同的键（覆盖 Windows 8.3 短路径与符号链接祖先）。
+        let future = dir.join("missing/nested/cairn-gc-same.log");
+        let before = path_identity_key(&future);
+        std::fs::create_dir_all(future.parent().unwrap()).unwrap();
+        std::fs::write(&future, b"ok").unwrap();
+        let after = path_identity_key(&future);
+        assert_eq!(before, after);
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("real-target");
+            let link_dir = dir.join("link-alias");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let via_link = link_dir.join("sub/gc.log");
+            let via_real = real_dir.join("sub/gc.log");
+            let before_link = path_identity_key(&via_link);
+            let before_real = path_identity_key(&via_real);
+            assert_eq!(before_link, before_real);
+            std::fs::create_dir_all(via_real.parent().unwrap()).unwrap();
+            std::fs::write(&via_real, b"gc").unwrap();
+            assert_eq!(before_link, path_identity_key(&via_link));
+            assert_eq!(before_link, path_identity_key(&via_real));
+        }
+
         assert_eq!(safe_segment("../1.21.1:alpha/s 1"), "___1.21.1_alpha_s_1");
         assert_eq!(safe_segment("   "), "default");
         assert_eq!(safe_segment(".."), "default");
