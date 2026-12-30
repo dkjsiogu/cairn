@@ -30,7 +30,7 @@
   <releases>
     <release version="0.51.0" date="2026-12-30">
       <description>
-        <p>Multi-instance client support and soft tactile polish: launch multiple accounts on the same version (including quick temporary offline names) with isolated session logs, GC logs, native generations, memory reservations and file-lock protection against duplicate accounts, active worlds and destructive edits; Quick Play directly into saved servers from Home or Ctrl+K; per-version preferred accounts; one-click missing-dependency mod search from the multi-session log viewer; queued auto-backups; smoother continuous transitions and press feedback at 0% idle CPU; and domestic OBS mirror fallback for automatic updates.</p>
+        <p>Multi-instance client support and soft tactile polish: launch multiple accounts on the same version (including quick temporary offline names) with isolated session logs, GC logs, native generations, memory reservations and file-lock protection against duplicate accounts, active worlds and destructive edits; Quick Play directly into saved servers from Home or Ctrl+K; per-version preferred accounts; one-click missing-dependency mod search from the multi-session log viewer; queued auto-backups; and smoother continuous transitions and press feedback at 0% idle CPU.</p>
       </description>
     </release>
     <release version="0.50.1" date="2026-12-04">

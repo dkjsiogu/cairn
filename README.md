@@ -93,8 +93,6 @@
 | 服务器版 · Windows x64 | [cairn-server.exe](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server.exe) | 约 11 MB | Windows 10/11，未实机测试 |
 | 服务器版 · Linux x64 (deb) | [cairn-server_0.51.0_amd64.deb](https://github.com/dkjsiogu/cairn/releases/latest/download/cairn-server_0.51.0_amd64.deb) | 约 4.7 MB | 同上 |
 
-国内镜像（OBS 直出，与自动更新同源，校验值同上）：[cairn.exe](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn.exe) · [cairn_0.51.0_amd64.deb](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn_0.51.0_amd64.deb) · [cairn-server.exe](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn-server.exe) · [cairn-server_0.51.0_amd64.deb](https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/cairn/releases/v0.51.0/cairn-server_0.51.0_amd64.deb)
-
 校验值：[SHA256SUMS](https://github.com/dkjsiogu/cairn/releases/latest/download/SHA256SUMS)（缺少 Java 时启动器可自动下载官方运行时）。
 
 ### Windows
