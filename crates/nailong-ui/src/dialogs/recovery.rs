@@ -87,11 +87,26 @@ impl App {
             }
         }
         if restore && blocked.is_none() {
+            let dir = recovery.game_dir.clone();
+            let profile = self
+                .row(&recovery.row_id)
+                .map(|r| r.profile.clone())
+                .unwrap_or_else(|| recovery.row_id.clone());
+            let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    self.error = Some("游戏正在使用这个版本，退出游戏后再退回".into());
+                    return;
+                }
+                Err(e) => {
+                    self.error = Some(format!("无法锁定版本目录：{e}"));
+                    return;
+                }
+            };
             self.play.recovery_open = false;
             self.play.recovery = None;
             self.error = None;
             self.notice = Some("正在退回…".into());
-            let dir = recovery.game_dir.clone();
             let id = recovery.point.id.clone();
             let (tx, rx) = mpsc::channel();
             self.rollback.rx = Some(rx);
@@ -99,6 +114,7 @@ impl App {
             self.content.game_dir.get_or_insert(dir.clone());
             let ctx = ctx.clone();
             std::thread::spawn(move || {
+                let _lease = lease;
                 let result = rollback::restore(&dir, &id)
                     .map(|count| format!("已退回 {count} 个文件，可以再试试开始游戏"))
                     .map_err(|e| e.to_string());

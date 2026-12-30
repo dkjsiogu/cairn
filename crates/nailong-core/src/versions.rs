@@ -233,7 +233,21 @@ pub fn default_name(mc: &str, loader: Loader) -> String {
     }
 }
 
-/// 没人用过的名字：重名时在后面加数字，`1.21.1 NeoForge 2`。
+/// 在基础名后拼上 `" {n}"`，按字符数安全截断基础名，保证总长度不超过 `NAME_MAX` 且末尾不留点号/空白。
+pub(crate) fn suffixed_name(base: &str, n: usize) -> String {
+    let suffix = format!(" {n}");
+    let max_prefix = NAME_MAX.saturating_sub(suffix.chars().count());
+    let prefix: String = base.chars().take(max_prefix).collect();
+    let prefix = prefix.trim().trim_end_matches('.').trim();
+    let candidate = if prefix.is_empty() {
+        format!("Minecraft{suffix}")
+    } else {
+        format!("{prefix}{suffix}")
+    };
+    check_name(&candidate).unwrap_or_else(|_| format!("Minecraft{suffix}"))
+}
+
+/// 没人用过的名字：重名时在后面加数字，`1.21.1 NeoForge 2`（超长时自动截断基础名保持合法）。
 pub fn unique_name(root: &Root, base: &str) -> String {
     let base = check_name(base).unwrap_or_else(|_| "Minecraft".to_string());
     let taken = |name: &str| {
@@ -243,13 +257,17 @@ pub fn unique_name(root: &Root, base: &str) -> String {
     if !taken(&base) {
         return base;
     }
-    (2..)
-        .map(|n| format!("{base} {n}"))
+    (2..=10_000)
+        .map(|n| suffixed_name(&base, n))
         .find(|name| !taken(name))
         .unwrap_or(base)
 }
 
 /// Windows 和 macOS 的文件系统不分大小写：`abc` 和 `ABC` 是同一个文件夹。
+pub(crate) fn name_taken(root: &Root, name: &str) -> bool {
+    root.version_dir(name).exists() || exists_ignoring_case(&root.versions(), name)
+}
+
 fn exists_ignoring_case(dir: &Path, name: &str) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
@@ -263,6 +281,7 @@ fn exists_ignoring_case(dir: &Path, name: &str) -> bool {
 
 /// 装一个版本：先在缓存里装原版和加载器，再合并写进 `versions/<名字>/`。
 /// 名字已经存在时就是补全或换加载器版本：游戏文件不动，只重写 JSON 和 jar。
+/// 核心内部强制持有版本/游戏目录严格排他写锁，防止覆盖运行中实例。
 pub fn install(
     root: &Root,
     name: &str,
@@ -271,6 +290,35 @@ pub fn install(
     loader_version: Option<&str>,
     mirror: &str,
     sink: &Sink,
+) -> Result<String> {
+    let name = check_name(name)?;
+    let gdir = game_dir(root, &name);
+    let row_lease = crate::launch::acquire_row_write_leases(root, &name, &gdir)?
+        .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再试".into()))?;
+    install_with_lease(
+        root,
+        &name,
+        mc,
+        loader,
+        loader_version,
+        mirror,
+        sink,
+        &row_lease,
+    )
+}
+
+/// 在调用方已持有 [`crate::launch::RowLease`]（排他写锁）的前提下执行安装或补全，
+/// 以类型系统证明所有权，覆盖备份恢复点→安装写入的完整原子窗口且绝不自锁。
+#[allow(clippy::too_many_arguments)]
+pub fn install_with_lease(
+    root: &Root,
+    name: &str,
+    mc: &str,
+    loader: Loader,
+    loader_version: Option<&str>,
+    mirror: &str,
+    sink: &Sink,
+    _lease: &crate::launch::RowLease,
 ) -> Result<String> {
     let name = check_name(name)?;
     let store = root.store();
@@ -298,12 +346,22 @@ pub fn install(
         // 补全整合包时，整合包的来历照旧。
         pack: self::meta(root, &name).and_then(|old| old.pack),
     };
-    create(root, &name, &profile, meta)?;
+    create_locked(root, &name, &profile, meta)?;
     Ok(name)
 }
 
 /// 把缓存里的 `profile` 合并成完整的版本 JSON，写进 `versions/<名字>/`，并放好客户端 jar。
+/// 外部调用强制持有版本/游戏目录严格排他写锁；已在外部持锁的内部流程请调用 [`create_locked`]。
 pub fn create(root: &Root, name: &str, profile: &str, meta: Meta) -> Result<()> {
+    let name = check_name(name)?;
+    let gdir = game_dir(root, &name);
+    let _row_lease = crate::launch::acquire_row_write_leases(root, &name, &gdir)?
+        .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再试".into()))?;
+    create_locked(root, &name, profile, meta)
+}
+
+/// 供调用方已持有目标排他写锁时直接写入版本 JSON 与 jar（避免同锁递归自阻塞）。
+pub(crate) fn create_locked(root: &Root, name: &str, profile: &str, meta: Meta) -> Result<()> {
     let name = check_name(name)?;
     let store = root.store();
     let resolved = manifest::resolve(&store, profile, &Context::current())?;
@@ -366,17 +424,39 @@ fn remove_stale_temps(to: &Path) {
     }
 }
 
+static DUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 删掉一个版本：整个文件夹移到回收站，包括存档。这个版本的启动参数也去掉。
+/// 核心内部强制持有版本/游戏目录严格排他写锁，并拦截正在运行或被游离 JVM/世界租约占用的版本。
 pub fn remove(root: &Root, name: &str) -> Result<()> {
     let dir = child_dir(root, name)?;
+    let gdir = game_dir(root, name);
+    let _row_lease = crate::launch::acquire_row_write_leases(root, name, &gdir)?
+        .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再试".into()))?;
+    // 先校验没有任何世界被占用；随即释放世界租约文件句柄（仍持有外部目录排他锁），
+    // 防止 Windows 上自身打开的 `gdir/.cairn/world-leases/*.lock` 阻止移入回收站。
+    let world_leases = crate::launch::ensure_no_worlds_in_use(&gdir)?;
+    drop(world_leases);
+    if !dir.is_dir() {
+        return Err(Error::Plain(format!("找不到版本「{name}」")));
+    }
     crate::paths::to_trash(&dir)?;
     forget(root, name);
     Ok(())
 }
 
 /// 直接删掉，找不回来。只在回收站用不了、玩家又确认过时用。
+/// 核心内部强制持有版本/游戏目录严格排他写锁，并拦截正在运行或被游离 JVM/世界租约占用的版本。
 pub fn remove_permanently(root: &Root, name: &str) -> Result<()> {
     let dir = child_dir(root, name)?;
+    let gdir = game_dir(root, name);
+    let _row_lease = crate::launch::acquire_row_write_leases(root, name, &gdir)?
+        .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再试".into()))?;
+    let world_leases = crate::launch::ensure_no_worlds_in_use(&gdir)?;
+    drop(world_leases);
+    if !dir.is_dir() {
+        return Err(Error::Plain(format!("找不到版本「{name}」")));
+    }
     std::fs::remove_dir_all(&dir).map_err(|e| io(&dir, e))?;
     forget(root, name);
     Ok(())
@@ -390,16 +470,34 @@ fn forget(root: &Root, name: &str) {
 }
 
 /// 改名：文件夹、JSON、jar、JSON 里的 `id` 和启动参数一起改。
+/// 核心内部按确定性顺序强制锁定源与目标目录（排他写锁）并校验无游离 JVM 存活。
 pub fn rename(root: &Root, from: &str, to: &str) -> Result<String> {
     let to = check_name(to)?;
     let from_dir = child_dir(root, from)?;
     if to == from {
         return Ok(to);
     }
+    let from_game = game_dir(root, from);
     let to_dir = root.version_dir(&to);
+    let _leases = crate::launch::acquire_mixed_dir_leases(
+        root,
+        &[],
+        &[from_dir.clone(), from_game.clone(), to_dir.clone()],
+    )?
+    .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再试".into()))?;
+    if crate::tuning::has_live_jvm_for_dir(root, from, &from_game)
+        || crate::tuning::has_live_jvm_for_dir(root, &to, &to_dir)
+    {
+        return Err(Error::Plain(
+            "这个版本正在运行中，请先退出游戏再改名".into(),
+        ));
+    }
+    if !from_dir.is_dir() {
+        return Err(Error::Plain(format!("找不到版本「{from}」")));
+    }
     // 只改大小写时，不分大小写的文件系统会说「已经有了」：那就是它自己。
     let same_folder = to.eq_ignore_ascii_case(from);
-    if !same_folder && (to_dir.exists() || exists_ignoring_case(&root.versions(), &to)) {
+    if !same_folder && name_taken(root, &to) {
         return Err(Error::Plain(format!("已经有叫「{to}」的版本了")));
     }
     // 按原样改 id：别的启动器写的版本文件（比如 HMCL 的 patches）别的部分一个字都不动。
@@ -434,11 +532,27 @@ pub fn rename(root: &Root, from: &str, to: &str) -> Result<String> {
 
 /// 复制一个版本：Mod、配置、资源包照搬，`worlds` 为真时连存档一起。日志、崩溃报告、
 /// 备份和恢复点不带过去。想试新 Mod 又怕弄坏时用。返回新版本的名字。
+/// 核心内部按确定性顺序锁定源目录（共享读锁）与目标目录（严格排他写锁），并使用唯一临时 staging 目录。
 pub fn duplicate(root: &Root, from: &str, to: &str, worlds: bool, sink: &Sink) -> Result<String> {
     let to = check_name(to)?;
     let from_dir = child_dir(root, from)?;
+    let from_game = game_dir(root, from);
     let to_dir = root.version_dir(&to);
-    if to_dir.exists() || exists_ignoring_case(&root.versions(), &to) {
+    let _leases = crate::launch::acquire_mixed_dir_leases(
+        root,
+        &[from_dir.clone(), from_game],
+        std::slice::from_ref(&to_dir),
+    )?
+    .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再试".into()))?;
+    if crate::tuning::has_live_jvm_for_dir(root, &to, &to_dir) {
+        return Err(Error::Plain(format!(
+            "目标版本「{to}」正在运行中，请换个名字"
+        )));
+    }
+    if !from_dir.is_dir() {
+        return Err(Error::Plain(format!("找不到版本「{from}」")));
+    }
+    if name_taken(root, &to) {
         return Err(Error::Plain(format!("已经有叫「{to}」的版本了")));
     }
     let mut version: Value = std::fs::read(root.version_json(from))
@@ -480,9 +594,11 @@ pub fn duplicate(root: &Root, from: &str, to: &str, worlds: bool, sink: &Sink) -
     }
     let total: u64 = files.iter().map(|(_, size)| size).sum();
 
-    // 复制到一半失败或取消时不留半个版本：先写进临时文件夹，全部好了再改名。
-    let part = root.versions().join(format!(".{to}.part"));
-    let _ = std::fs::remove_dir_all(&part);
+    // 复制到一半失败或取消时不留半个版本：先写进操作唯一临时文件夹，全部好了再改名。
+    let seq = DUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = root
+        .versions()
+        .join(format!(".{to}.part-{}-{seq}", std::process::id()));
     let mut copy = || -> Result<()> {
         let mut done = 0u64;
         for (index, (relative, size)) in files.iter().enumerate() {
@@ -1302,6 +1418,112 @@ mod tests {
         assert!(!old.exists() && !old_object.exists());
         assert!(!store.version_dir("1.20.1").exists());
         assert!(used.exists() && patched.exists());
+        let _ = std::fs::remove_dir_all(root.dir());
+    }
+
+    #[test]
+    fn remove_and_rename_block_live_jvm_and_active_world() {
+        let root = temp_root("guard");
+        fake_store(&root);
+        create(&root, "生存", "neoforge-21.1.209", neoforge_meta()).unwrap();
+        let gdir = game_dir(&root, "生存");
+        write(&gdir.join("saves/home/level.dat"), b"world");
+
+        // 活跃世界租约必须阻止 remove / remove_permanently。
+        let wl = crate::launch::acquire_world_lease(&gdir, "home")
+            .unwrap()
+            .expect("应拿到世界租约");
+        assert!(remove(&root, "生存").is_err());
+        assert!(remove_permanently(&root, "生存").is_err());
+        assert!(root.version_dir("生存").is_dir());
+        drop(wl);
+
+        // 游离存活 JVM 预留必须阻止 remove / remove_permanently / rename。
+        let guard = crate::tuning::reserve_memory_for(
+            &root,
+            "detached-jvm-test",
+            std::process::id(),
+            2048,
+            "生存",
+            &gdir,
+        )
+        .unwrap();
+        assert!(remove(&root, "生存").is_err());
+        assert!(remove_permanently(&root, "生存").is_err());
+        assert!(rename(&root, "生存", "新生存").is_err());
+        assert!(root.version_dir("生存").is_dir());
+        drop(guard);
+
+        // 释放全部占用后可以正常改名与删除（包含空闲 saves 目录）。
+        let renamed = rename(&root, "生存", "新生存").unwrap();
+        assert_eq!(renamed, "新生存");
+        remove_permanently(&root, "新生存").unwrap();
+        assert!(!root.version_dir("新生存").exists());
+        let _ = std::fs::remove_dir_all(root.dir());
+    }
+
+    #[test]
+    fn duplicate_uses_shared_source_and_exclusive_target_locks() {
+        let root = temp_root("dup-locks");
+        fake_store(&root);
+        create(&root, "源", "neoforge-21.1.209", neoforge_meta()).unwrap();
+        let src_dir = game_dir(&root, "源");
+        let dst_dir = root.version_dir("副本");
+        let sink = crate::progress::noop();
+
+        // 目标目录被其他操作排他锁定时，duplicate 必须拒绝且不建半成品目录。
+        let foreign_part = root.versions().join(".副本.part-foreign-99");
+        write(&foreign_part.join("marker.txt"), b"keep");
+        let target_lock = crate::launch::acquire_row_write_leases(&root, "副本", &dst_dir)
+            .unwrap()
+            .expect("应拿到目标排他锁");
+        assert!(duplicate(&root, "源", "副本", false, &sink).is_err());
+        assert!(!dst_dir.exists());
+        assert!(
+            foreign_part.join("marker.txt").is_file(),
+            "不得误删其他并发复制的 staging 目录"
+        );
+        drop(target_lock);
+
+        // 源目录仅持共享读锁时，duplicate 仍应成功完成且不碰他人的 staging 目录。
+        let source_shared = crate::launch::acquire_row_shared_leases(&root, "源", &src_dir)
+            .unwrap()
+            .expect("应拿到源共享读锁");
+        let out = duplicate(&root, "源", "副本", false, &sink).unwrap();
+        assert_eq!(out, "副本");
+        assert!(dst_dir.is_dir());
+        assert!(foreign_part.join("marker.txt").is_file());
+        drop(source_shared);
+
+        // 目标目录若已存在（或仅大小写冲突），重复 duplicate 必须拒绝。
+        assert!(duplicate(&root, "源", "副本", false, &sink).is_err());
+        let _ = std::fs::remove_dir_all(root.dir());
+    }
+
+    #[test]
+    fn install_rejects_target_with_active_shared_row_lease() {
+        let root = temp_root("install-lock");
+        fake_store(&root);
+        create(&root, "生存", "neoforge-21.1.209", neoforge_meta()).unwrap();
+        let gdir = game_dir(&root, "生存");
+        let running = crate::launch::acquire_row_shared_leases(&root, "生存", &gdir)
+            .unwrap()
+            .expect("应拿到模拟运行中的共享读锁");
+        let err = install(
+            &root,
+            "生存",
+            "1.21.1",
+            Loader::Vanilla,
+            None,
+            "",
+            &crate::progress::noop(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("正在运行") || err.to_string().contains("修改中"),
+            "意外错误: {err}"
+        );
+        drop(running);
         let _ = std::fs::remove_dir_all(root.dir());
     }
 }

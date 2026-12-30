@@ -328,6 +328,7 @@ pub fn install(ctx: &egui::Context) {
         style.visuals = visuals(palette, dark);
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.spacing.menu_margin = egui::Margin::same(6);
         style.spacing.interact_size.y = 30.0;
         style.animation_time = 0.12;
         style.text_styles = [

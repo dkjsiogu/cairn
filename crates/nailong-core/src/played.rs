@@ -49,36 +49,48 @@ fn save(root: &Root, all: &Played) -> Result<()> {
     crate::paths::write_atomic(&path, &bytes)
 }
 
+fn lock_path(root: &Root) -> std::path::PathBuf {
+    root.dir().join("played.lock")
+}
+
 /// 记下一局：什么时候开始、玩了多久、怎么退出的。返回这个版本更新后的记录。
 pub fn record(root: &Root, name: &str, started: u64, seconds: u64, code: i32) -> Result<Stat> {
-    let mut all = load(root);
-    let stat = all.entry(name.to_string()).or_default();
-    stat.seconds += seconds;
-    stat.launches += 1;
-    stat.last = stat.last.max(started);
-    if is_good(code, seconds) {
-        stat.last_good = stat.last_good.max(started);
-    }
-    let stat = stat.clone();
-    save(root, &all)?;
-    Ok(stat)
+    crate::lock::with_file_lock(&lock_path(root), || {
+        let mut all = load(root);
+        let stat = all.entry(name.to_string()).or_default();
+        stat.seconds += seconds;
+        stat.launches += 1;
+        stat.last = stat.last.max(started);
+        if is_good(code, seconds) {
+            stat.last_good = stat.last_good.max(started);
+        }
+        let stat = stat.clone();
+        save(root, &all)?;
+        Ok(stat)
+    })
 }
 
 /// 版本改名时把记录带过去。
 pub fn rename(root: &Root, from: &str, to: &str) {
-    let mut all = load(root);
-    if let Some(stat) = all.remove(from) {
-        all.insert(to.to_string(), stat);
-        let _ = save(root, &all);
-    }
+    let _ = crate::lock::with_file_lock(&lock_path(root), || {
+        let mut all = load(root);
+        if let Some(stat) = all.remove(from) {
+            all.insert(to.to_string(), stat);
+            save(root, &all)?;
+        }
+        Ok(())
+    });
 }
 
 /// 版本删掉后不留记录。
 pub fn forget(root: &Root, name: &str) {
-    let mut all = load(root);
-    if all.remove(name).is_some() {
-        let _ = save(root, &all);
-    }
+    let _ = crate::lock::with_file_lock(&lock_path(root), || {
+        let mut all = load(root);
+        if all.remove(name).is_some() {
+            save(root, &all)?;
+        }
+        Ok(())
+    });
 }
 
 /// 「12 小时」「35 分钟」这样的时长；不到一分钟是「不到 1 分钟」。

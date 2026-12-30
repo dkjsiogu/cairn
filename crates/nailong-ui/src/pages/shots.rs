@@ -50,7 +50,7 @@ enum Purpose {
 enum Done {
     Thumb(PathBuf, Option<egui::ColorImage>),
     Full(PathBuf, Purpose, Option<image::RgbaImage>),
-    Scanned(Vec<Shot>),
+    Scanned(u64, Vec<Shot>),
 }
 
 struct Viewer {
@@ -87,7 +87,9 @@ pub(crate) struct Shots {
     /// 至少列完一次。
     pub(crate) loaded: bool,
     scanning: bool,
-    scanned_at: f64,
+    pending_rescan: Option<Vec<(PathBuf, String)>>,
+    scan_gen: u64,
+    scanned_at: Option<Instant>,
     thumbs: HashMap<PathBuf, Thumb>,
     jobs: mpsc::Sender<Job>,
     done_tx: mpsc::Sender<Done>,
@@ -202,7 +204,9 @@ impl Shots {
             list: Vec::new(),
             loaded: false,
             scanning: false,
-            scanned_at: f64::NEG_INFINITY,
+            pending_rescan: None,
+            scan_gen: 0,
+            scanned_at: None,
             thumbs: HashMap::new(),
             jobs,
             done_tx,
@@ -215,13 +219,20 @@ impl Shots {
         }
     }
 
-    /// 在后台重新列一遍。`dirs` 是每个游戏目录和它对应的版本名。
+    /// 在后台重新列一遍。`dirs` 是每个游戏目录和它对应的版本名；若已有扫描在进行则合并为待办，不叠发。
     pub(crate) fn rescan(&mut self, ctx: &egui::Context, dirs: Vec<(PathBuf, String)>) {
         if self.scanning {
+            self.pending_rescan = Some(dirs);
             return;
         }
+        self.start_scan(ctx, dirs);
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context, dirs: Vec<(PathBuf, String)>) {
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let scan_id = self.scan_gen;
         self.scanning = true;
-        self.scanned_at = ctx.input(|i| i.time);
+        self.scanned_at = Some(Instant::now());
         let root = self.root.clone();
         let tx = self.done_tx.clone();
         let ctx = ctx.clone();
@@ -244,14 +255,14 @@ impl Shots {
                     meta: shot.meta,
                 })
                 .collect();
-            let _ = tx.send(Done::Scanned(list));
+            let _ = tx.send(Done::Scanned(scan_id, list));
             ctx.request_repaint();
         });
     }
 
-    /// 上次列目录是多久以前（秒）。
-    pub(crate) fn age(&self, now: f64) -> f64 {
-        now - self.scanned_at
+    /// 上次列目录距今多久；尚未扫描过则返回 `None`。
+    pub(crate) fn age(&self) -> Option<Duration> {
+        self.scanned_at.map(|at| at.elapsed())
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<ViewerEvent> {
@@ -263,7 +274,10 @@ impl Shots {
         let now = ctx.input(|i| i.time);
         while let Ok(done) = self.done.try_recv() {
             match done {
-                Done::Scanned(list) => {
+                Done::Scanned(scan_id, list) => {
+                    if scan_id != self.scan_gen {
+                        continue;
+                    }
                     self.scanning = false;
                     self.loaded = true;
                     let alive: HashSet<&PathBuf> = list.iter().map(|shot| &shot.path).collect();
@@ -277,6 +291,9 @@ impl Shots {
                         }
                     }
                     self.list = list;
+                    if let Some(next_dirs) = self.pending_rescan.take() {
+                        self.start_scan(ctx, next_dirs);
+                    }
                 }
                 Done::Thumb(path, image) => {
                     let thumb = match image {
@@ -442,11 +459,7 @@ impl Shots {
         let id = egui::Id::unique(("shot", scope, &shot.path));
         let response = ui.interact(base, id, egui::Sense::click());
         let reduced = motion::reduced();
-        let hover = if reduced {
-            if response.hovered() { 1.0 } else { 0.0 }
-        } else {
-            ctx.animate_bool_with_time(id, response.hovered(), 0.12)
-        };
+        let hover = motion::animate_eased(&ctx, id, response.hovered(), 0.12);
         let rect = base.expand(hover * 2.0);
         let painter = ui.painter();
         painter.rect_filled(rect, radius, t::wash());

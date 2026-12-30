@@ -11,7 +11,7 @@ use nailong_core::yggdrasil;
 /// 头像：皮肤的脸。
 pub(crate) enum Face {
     Loading,
-    Ready(egui::TextureHandle),
+    Ready(egui::TextureHandle, f64),
     Missing,
 }
 
@@ -68,18 +68,19 @@ impl App {
         self.accounts.current()
     }
 
-    pub(crate) fn save_accounts(&mut self) {
-        if let Err(e) = self.accounts.save(&self.root) {
-            self.error = Some(format!("账户没能保存：{e}"));
-        }
-    }
-
     pub(crate) fn select_account(&mut self, id: &str) {
-        if self.accounts.select(id) {
-            self.save_accounts();
-            if let Some(account) = self.accounts.current() {
-                self.notice = Some(format!("已切换到 {}", account.name));
+        let id_owned = id.to_string();
+        match Accounts::update_locked(&self.root, |fresh| {
+            let changed = fresh.select(&id_owned);
+            (changed, fresh.clone())
+        }) {
+            Ok((changed, updated)) => {
+                self.accounts = updated;
+                if changed && let Some(account) = self.accounts.current() {
+                    self.notice = Some(format!("已切换到 {}", account.name));
+                }
             }
+            Err(e) => self.error = Some(format!("账户没能保存：{e}")),
         }
     }
 
@@ -171,8 +172,10 @@ impl App {
                 Msg::AccountAdded(result) => match result {
                     Ok(account) => {
                         let name = account.name.clone();
-                        self.accounts.add(*account);
-                        self.save_accounts();
+                        match nailong_core::accounts::upsert_account_locked(&self.root, *account) {
+                            Ok((_, updated)) => self.accounts = updated,
+                            Err(e) => self.error = Some(format!("账户没能保存：{e}")),
+                        }
                         self.login.add = None;
                         self.notice = Some(format!("已添加 {name}"));
                     }
@@ -184,12 +187,16 @@ impl App {
                     }
                 },
                 Msg::Face(url, image) => {
+                    let loaded_at = ctx.input(|i| i.time);
                     let face = match image {
-                        Some(image) => Face::Ready(ctx.load_texture(
-                            format!("face:{url}"),
-                            image,
-                            egui::TextureOptions::NEAREST,
-                        )),
+                        Some(image) => Face::Ready(
+                            ctx.load_texture(
+                                format!("face:{url}"),
+                                image,
+                                egui::TextureOptions::NEAREST,
+                            ),
+                            loaded_at,
+                        ),
                         None => Face::Missing,
                     };
                     self.login.faces.insert(url, face);
@@ -199,15 +206,15 @@ impl App {
         }
     }
 
-    /// 皮肤的脸；还没有就在后台去取，先返回 None（画首字母）。
+    /// 皮肤的脸与加载完成时间戳；还没有就在后台去取，先返回 None（画首字母）。
     pub(crate) fn face(
         &mut self,
         ctx: &egui::Context,
         skin: Option<&str>,
-    ) -> Option<egui::TextureHandle> {
+    ) -> Option<(egui::TextureHandle, f64)> {
         let url = skin?;
         match self.login.faces.get(url) {
-            Some(Face::Ready(texture)) => return Some(texture.clone()),
+            Some(Face::Ready(texture, at)) => return Some((texture.clone(), *at)),
             Some(_) => return None,
             None => {}
         }
@@ -248,7 +255,7 @@ impl App {
         };
         let list: Vec<Account> = self.accounts.list.clone();
         let current = self.accounts.current.clone();
-        let faces: Vec<Option<egui::TextureHandle>> = list
+        let faces: Vec<Option<(egui::TextureHandle, f64)>> = list
             .iter()
             .map(|a| self.face(ctx, a.skin.as_deref()))
             .collect();
@@ -259,6 +266,7 @@ impl App {
         let area_id = egui::Id::unique("account_menu");
         let enter = transition::modal_enter(ctx, area_id);
         let area = egui::Area::new(area_id)
+            .fade_in(false)
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(egui::pos2(anchor.left(), anchor.top() - 6.0))
@@ -391,6 +399,7 @@ impl App {
         let modal_id = egui::Id::unique("remove_account");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(modal_frame())
             .show(ctx, |ui| {
@@ -434,8 +443,14 @@ impl App {
             close = true;
         }
         if confirm {
-            self.accounts.remove(&id);
-            self.save_accounts();
+            let id_owned = id.clone();
+            match Accounts::update_locked(&self.root, |fresh| {
+                fresh.remove(&id_owned);
+                fresh.clone()
+            }) {
+                Ok(updated) => self.accounts = updated,
+                Err(e) => self.error = Some(format!("账户没能保存：{e}")),
+            }
             self.login.remove = None;
             self.notice = Some(format!("已移除 {}", account.name));
         } else if close {
@@ -452,6 +467,7 @@ impl App {
         let modal_id = egui::Id::unique("login_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(modal_frame())
             .show(ctx, |ui| {
@@ -533,6 +549,7 @@ impl App {
         let modal_id = egui::Id::unique("login_error_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(modal_frame())
             .show(ctx, |ui| {
@@ -666,7 +683,7 @@ fn account_menu_items(ui: &mut egui::Ui, account: &Account) -> Option<MenuAction
 fn account_row(
     ui: &mut egui::Ui,
     account: &Account,
-    face: Option<&egui::TextureHandle>,
+    face: Option<&(egui::TextureHandle, f64)>,
     current: bool,
 ) -> AccountRow {
     let (rect, response) =
@@ -677,7 +694,14 @@ fn account_row(
         egui::pos2(rect.left() + 10.0, rect.center().y - 14.0),
         egui::vec2(28.0, 28.0),
     );
-    draw_avatar(ui.painter(), icon, &account.name, face);
+    draw_avatar_faded(
+        ui.ctx(),
+        ui.painter(),
+        icon,
+        &account.name,
+        face.map(|(t, _)| t),
+        face.map(|(_, at)| *at),
+    );
     let text_left = rect.left() + 48.0;
     ui.painter().text(
         egui::pos2(text_left, rect.center().y - 9.0),
@@ -728,6 +752,37 @@ fn account_row(
         response,
         clicked,
         dots,
+    }
+}
+
+/// 头像：有皮肤画脸（带 160ms 温润淡入），没有画首字母。
+pub(crate) fn draw_avatar_faded(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    name: &str,
+    face: Option<&egui::TextureHandle>,
+    ready_at: Option<f64>,
+) {
+    match face {
+        Some(texture) => {
+            let fade = ready_at.map_or(1.0, |at| motion::fade_in_since(ctx, at, 0.16));
+            if fade < 1.0 {
+                initial_avatar(painter, rect, name);
+            }
+            painter.add(
+                egui::epaint::RectShape::filled(
+                    rect,
+                    motion::R,
+                    egui::Color32::WHITE.gamma_multiply(fade),
+                )
+                .with_texture(
+                    texture.id(),
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                ),
+            );
+        }
+        None => initial_avatar(painter, rect, name),
     }
 }
 
@@ -873,17 +928,19 @@ pub(crate) fn open_url(url: &str) {
 
 /// 第一次打开 0.40：把以前设置里的玩家名变成一个离线账户（还没有任何账户时）。
 pub(crate) fn load_accounts(root: &Root, legacy_name: &str) -> Accounts {
-    let mut accounts = Accounts::load(root);
-    if accounts.list.is_empty() {
-        accounts.add(Account::offline(legacy_name));
-        let _ = accounts.save(root);
-    }
-    if accounts.current().is_none()
-        && let Some(first) = accounts.list.first().map(|a| a.id.clone())
-    {
-        accounts.select(&first);
-    }
-    accounts
+    let legacy = legacy_name.to_string();
+    Accounts::update_locked(root, |accounts| {
+        if accounts.list.is_empty() {
+            accounts.add(Account::offline(&legacy));
+        }
+        if accounts.current().is_none()
+            && let Some(first) = accounts.list.first().map(|a| a.id.clone())
+        {
+            accounts.select(&first);
+        }
+        accounts.clone()
+    })
+    .unwrap_or_else(|_| Accounts::load(root))
 }
 
 #[cfg(test)]

@@ -40,9 +40,11 @@ impl App {
         self.install.catalog_rx = Some(rx);
         let root = self.root.clone();
         let source = self.prefs.source.clone();
+        let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let result = catalog::load(&root, &source).map_err(|e| e.to_string());
             let _ = tx.send(Msg::Catalog(result));
+            ctx.request_repaint();
         });
     }
 
@@ -148,15 +150,28 @@ impl App {
             self.error = Some(format!("这个版本没有可用的 {}", loader.name()));
             return;
         }
-        // 补全正在玩的版本会改它的文件：等游戏退出。
-        if self.is_running(&name) {
-            self.error = Some("游戏正在使用这个版本，退出游戏后再修改".into());
-            return;
-        }
-        let name = match versions::check_name(&name) {
+        let name = match versions::check_name(name.trim()) {
             Ok(name) => name,
             Err(e) => {
                 self.error = Some(e.to_string());
+                return;
+            }
+        };
+        // 补全正在玩的版本会改它的文件：先拿排他写锁并传给 `versions::install_with_lease`，覆盖恢复点与安装全程。
+        if let Some(reason) = self.write_block(Some(&name)) {
+            self.error = Some(reason.into());
+            return;
+        }
+        let target_game_dir = versions::game_dir(&self.root, &name);
+        let row_lease = match launch::acquire_row_write_leases(&self.root, &name, &target_game_dir)
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.error = Some("游戏正在使用这个版本，退出游戏后再修改".into());
+                return;
+            }
+            Err(e) => {
+                self.error = Some(format!("无法锁定版本目录：{e}"));
                 return;
             }
         };
@@ -171,6 +186,7 @@ impl App {
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Install);
+        self.busy_row = Some(name.clone());
         self.activity = Some(
             Activity::new(name.clone(), "准备安装").expect(match loader {
                 LoaderKind::Forge | LoaderKind::NeoForge => crate::activity::plan::FORGE,
@@ -220,7 +236,7 @@ impl App {
                 return;
             }
             let version = (loader != LoaderKind::Vanilla).then_some(version);
-            let result = versions::install(
+            let result = versions::install_with_lease(
                 &root,
                 &name,
                 &mc,
@@ -228,6 +244,7 @@ impl App {
                 version.as_deref(),
                 &source,
                 &sink,
+                &row_lease,
             );
             let msg = match result {
                 Ok(name) => Msg::InstallDone(name),
@@ -532,6 +549,7 @@ impl App {
                                                     .desired_width(ui.available_width())
                                                     .frame(field_frame()),
                                             );
+                                            paint_input_focus_ring(ui, &response, motion::R);
                                             if response.changed() {
                                                 self.install.name_edited = true;
                                             }
@@ -705,21 +723,14 @@ impl App {
                             ui.add_space(12.0);
                         }
                         ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    self.busy.is_none(),
-                                    egui::Button::new(
-                                        egui::RichText::new("继续安装")
-                                            .size(13.0)
-                                            .family(bold_family())
-                                            .color(t::ink()),
-                                    )
-                                    .fill(t::accent())
-                                    .corner_radius(motion::R)
-                                    .min_size(egui::vec2(120.0, 36.0)),
-                                )
-                                .clicked()
-                            {
+                            if motion::primary_sized(
+                                ui,
+                                "继续安装",
+                                self.busy.is_none(),
+                                120.0,
+                                36.0,
+                                13.0,
+                            ) {
                                 match target.clone() {
                                     RepairTarget::Loader {
                                         mc,
@@ -768,20 +779,43 @@ pub(crate) fn loader_tile(
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 68.0), sense);
     let hover = motion::hover_amount(ui, response.id.with("hover"), enabled && response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("press"),
+        enabled && response.is_pointer_button_down_on(),
+        enabled && response.clicked(),
+    );
+    let paint_rect = if enabled {
+        rect.shrink2(egui::vec2(0.5 * press, 0.35 * press))
+    } else {
+        rect
+    };
     let fill = if selected {
-        t::tint(t::accent(), 0.11)
-    } else if hover > 0.0 {
-        t::tint(t::wash(), hover)
+        t::tint(t::accent(), 0.11 + 0.06 * press)
+    } else if hover > 0.0 || press > 0.0 {
+        motion::mix(
+            t::tint(t::wash(), hover),
+            motion::mix(t::wash(), t::control(), 0.22),
+            press,
+        )
     } else {
         t::bg()
     };
     let border = if selected {
-        egui::Stroke::new(1.0, t::tint(t::accent(), 0.28))
+        egui::Stroke::new(1.0, t::tint(t::accent(), 0.28 + 0.18 * press))
     } else {
-        egui::Stroke::new(1.0, motion::mix(t::hairline(), t::control(), hover))
+        egui::Stroke::new(
+            1.0,
+            motion::mix(t::hairline(), t::control(), hover.max(press)),
+        )
     };
-    ui.painter()
-        .rect(rect, motion::R, fill, border, egui::StrokeKind::Inside);
+    ui.painter().rect(
+        paint_rect,
+        motion::R,
+        fill,
+        border,
+        egui::StrokeKind::Inside,
+    );
     let glyph_color = if !enabled {
         t::dim()
     } else if selected {
@@ -791,7 +825,7 @@ pub(crate) fn loader_tile(
     };
     loader_glyph(
         ui.painter(),
-        rect.left_top() + egui::vec2(19.0, 21.0),
+        paint_rect.left_top() + egui::vec2(19.0, 21.0),
         kind.core(),
         glyph_color,
     );

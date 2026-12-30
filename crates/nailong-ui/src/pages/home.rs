@@ -1,4 +1,4 @@
-//! 启动台：当前版本、开始游戏、启动参数、摘要和截图墙。
+//! 启动台：当前版本、多开启动与账户浮层、运行中会话条、启动参数、摘要与截图墙。
 
 use crate::prelude::*;
 
@@ -77,7 +77,6 @@ impl App {
                                 ui.separator();
                                 ui.add_space(12.0);
 
-                                // 第一步：Java。没有 Java 不拦着下载，但先把路说清楚。
                                 ui.horizontal_top(|ui| {
                                     onboarding_badge(ui, "1", self.env.java_ok);
                                     ui.add_space(10.0);
@@ -157,7 +156,6 @@ impl App {
                                 ui.separator();
                                 ui.add_space(12.0);
 
-                                // 第二步：目录。玩家只需要知道东西放在哪。
                                 ui.horizontal_top(|ui| {
                                     onboarding_badge(ui, "2", true);
                                     ui.add_space(10.0);
@@ -203,7 +201,6 @@ impl App {
                                 ui.separator();
                                 ui.add_space(12.0);
 
-                                // 第三步：只留一个主行动，整合包是次选。
                                 ui.horizontal_top(|ui| {
                                     onboarding_badge(ui, "3", false);
                                     ui.add_space(10.0);
@@ -279,35 +276,52 @@ impl App {
             cache = self.home_cache_for(&row, &game_dir);
         }
         let ring_data = self.ring_data(&row, &cache);
-        let running = ring_data.state == rings::State::Running;
-        let session_status = self.session(&row.id).map(|session| session.status());
+        let row_sessions: Vec<(launch::SessionId, SessionPlayer, String)> = self
+            .sessions_for_row(&row.id)
+            .into_iter()
+            .map(|s| (s.id, s.player.clone(), s.status_with_target()))
+            .collect();
+        let running = !row_sessions.is_empty();
+        let resolved_player = self.resolve_launch_account(&row.id, None);
+        let resolved_busy =
+            running && self.is_account_running_on_row(&row.id, &resolved_player.account_key);
+        let first_session = row_sessions.first().map(|(id, _, s)| (*id, s.clone()));
         let stat = self.play.stats.get(&row.id).cloned().unwrap_or_default();
         let (title, named) = home_title(&row);
-        // 能不能启动后直接进最近的世界（1.20 起的版本）。
+        let quick_ok = self.quick_play_ok(&row);
         let quick_world = cache
             .latest_world
             .as_ref()
-            .filter(|_| !running && self.quick_play_ok(&row))
+            .filter(|_| quick_ok)
             .map(|world| world.name.clone());
+        let quick_world_busy = quick_world
+            .as_deref()
+            .and_then(|world| self.world_running_by(&game_dir, world));
+        let quick_server = if cache.latest_world.is_none() {
+            cache.servers.first().cloned()
+        } else {
+            None
+        };
         let compact_h = ui.ctx().content_rect().height() < 680.0;
         let hero_h: f32 = if compact_h { 230.0 } else { 290.0 };
         let width = (ui.available_width() - 72.0).clamp(320.0, 1000.0);
         let pad = ((ui.available_width() - width) / 2.0).max(0.0);
 
         let mut chosen: Option<String> = None;
-        let mut primary = false;
+        let mut primary_action: Option<HomePrimaryAction> = None;
+        let mut multi_anchor: Option<egui::Rect> = None;
         let mut clicked_layer = None;
         let mut open_saves = false;
         let mut open_content = false;
         let mut open_manage = false;
-        let mut stop: Option<bool> = None;
+        let mut stop_session: Option<launch::SessionId> = None;
+        let mut log_session: Option<launch::SessionId> = None;
         let mut enter_world = false;
-        let stop_confirm = self.play.stop_confirm.as_deref() == Some(row.id.as_str());
+        let mut connect_server: Option<String> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 内容不满一屏时整体略偏上居中，避免都挤在顶部。
                 let spare = ui.available_height() - hero_h - 150.0;
                 ui.add_space((spare * 0.4).max(if compact_h { 16.0 } else { 34.0 }));
                 ui.horizontal(|ui| {
@@ -333,22 +347,21 @@ impl App {
                                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
                         );
                         child.add_space((hero_h - 206.0).max(0.0) / 2.0);
-                        let status = match (&session_status, ring_data.state) {
-                            (Some(status), _) => status.clone(),
-                            (None, rings::State::Missing) => {
-                                format!("缺 {} 个文件", row.health.missing)
-                            }
-                            // 玩过的写玩了多久；没玩过的只说装好了。
-                            (None, _) if stat.seconds >= 60 => {
-                                format!("玩了 {}", nailong_core::played::human(stat.seconds))
-                            }
-                            (None, _) => "安装完整".to_string(),
+                        let status = if row_sessions.len() > 1 {
+                            format!("{} 个实例运行中", row_sessions.len())
+                        } else if let Some((_, s)) = &first_session {
+                            s.clone()
+                        } else if ring_data.state == rings::State::Missing {
+                            format!("缺 {} 个文件", row.health.missing)
+                        } else if stat.seconds >= 60 {
+                            format!("玩了 {}", nailong_core::played::human(stat.seconds))
+                        } else {
+                            "安装完整".to_string()
                         };
                         let loader = match &row.loader_version {
                             Some(version) => format!("{} {version}", row.loader.name()),
                             None => row.loader.name().to_string(),
                         };
-                        // 起过名字的版本：大字是名字，这一行补上游戏版本。
                         let kind = if named {
                             format!("{} · {loader}", row.mc)
                         } else {
@@ -378,7 +391,6 @@ impl App {
                                     }),
                             );
                         });
-                        // 版本名完整显示：放得下用大字，放不下按宽度缩小，太长才换成两行。
                         let (size, wrap) = fit_title(&child, &title, left.width());
                         let label = egui::Label::new(
                             egui::RichText::new(&title)
@@ -391,49 +403,8 @@ impl App {
                             .on_hover_text(format!("{}\n{}", row.id, row_kind(&row)));
                         child.add_space(14.0);
                         child.horizontal(|ui| {
-                            if running {
-                                // 游戏开着：主按钮看这一局的输出，旁边能结束它。
-                                if motion::secondary_sized_glyph(
-                                    ui,
-                                    "查看日志",
-                                    true,
-                                    114.0,
-                                    40.0,
-                                    14.0,
-                                    motion::SecondaryGlyph::Terminal,
-                                )
-                                .on_hover_text("实时查看游戏输出")
-                                .clicked()
-                                {
-                                    primary = true;
-                                }
-                                if stop_confirm {
-                                    if danger_button(ui, "确认结束", 96.0, 40.0)
-                                        .on_hover_text("未保存的进度会丢失")
-                                        .clicked()
-                                    {
-                                        stop = Some(true);
-                                    }
-                                    if motion::secondary_sized(ui, "取消", true, 64.0, 40.0, 14.0)
-                                        .clicked()
-                                    {
-                                        stop = Some(false);
-                                    }
-                                } else if motion::secondary_sized_glyph(
-                                    ui,
-                                    "结束游戏",
-                                    true,
-                                    110.0,
-                                    40.0,
-                                    14.0,
-                                    motion::SecondaryGlyph::Stop,
-                                )
-                                .on_hover_text("强制结束进程（正常退出请在游戏内操作）")
-                                .clicked()
-                                {
-                                    self.play.stop_confirm = Some(row.id.clone());
-                                }
-                            } else {
+                            if !running {
+                                // 状态 0：当前版本无运行实例
                                 let (label, glyph) = match ring_data.state {
                                     rings::State::Missing => {
                                         ("补全文件", motion::PrimaryGlyph::Download)
@@ -443,7 +414,64 @@ impl App {
                                 if motion::primary_sized_glyph(
                                     ui, label, true, 150.0, 40.0, 14.0, glyph,
                                 ) {
-                                    primary = true;
+                                    primary_action = Some(if row.health.missing > 0 {
+                                        HomePrimaryAction::Repair
+                                    } else {
+                                        HomePrimaryAction::LaunchDefault
+                                    });
+                                }
+                            } else if !resolved_busy {
+                                // 状态 1：运行中，且解析账户未在当前版本运行 → 1 步直开
+                                let btn_w = (left.width() - 112.0).clamp(136.0, 204.0);
+                                let name_budget = (btn_w - 86.0).max(40.0);
+                                let shown_name = elide_middle(
+                                    ui,
+                                    &resolved_player.name,
+                                    &egui::FontId::new(14.0, bold_family()),
+                                    name_budget,
+                                );
+                                let btn_label = format!("以 {shown_name} 启动");
+                                if motion::primary_sized_glyph(
+                                    ui,
+                                    &btn_label,
+                                    true,
+                                    btn_w,
+                                    40.0,
+                                    14.0,
+                                    motion::PrimaryGlyph::Play,
+                                ) {
+                                    primary_action = Some(HomePrimaryAction::LaunchResolved(
+                                        resolved_player.account_id.clone(),
+                                    ));
+                                }
+                            } else {
+                                // 状态 2：运行中，且当前解析账户已在该版本运行 → 锚点多开浮层
+                                let btn_w = (left.width() - 112.0).clamp(136.0, 204.0);
+                                let btn_label = if btn_w < 176.0 {
+                                    "多开 / 换号 ▾"
+                                } else {
+                                    "多开 / 换号启动 ▾"
+                                };
+                                let before = ui.cursor().min;
+                                let clicked = motion::primary_sized_glyph(
+                                    ui,
+                                    btn_label,
+                                    true,
+                                    btn_w,
+                                    40.0,
+                                    14.0,
+                                    motion::PrimaryGlyph::Play,
+                                );
+                                multi_anchor = Some(egui::Rect::from_min_size(
+                                    before,
+                                    egui::vec2(btn_w, 40.0),
+                                ));
+                                if clicked {
+                                    self.home.multi_open = !self.home.multi_open;
+                                    self.home.switch_open = false;
+                                    if !self.home.multi_open {
+                                        self.home.temp_offline_open = false;
+                                    }
                                 }
                             }
                             if rows.len() > 1
@@ -454,23 +482,54 @@ impl App {
                         });
                         child.add_space(12.0);
                         self.launch_pills(&mut child, &row);
-                        // 名字换成两行、窄窗口参数折行时，左边可能比预留的高：把多出来的让出来，
-                        // 不压到下面的摘要。
                         let overflow = child.min_rect().bottom() - hero.bottom();
                         if overflow > 0.0 {
                             ui.add_space(overflow + 8.0);
                         }
 
+                        // 运行中会话条：在 ScrollArea 文档流内，不挤占 hero_h。
+                        if !row_sessions.is_empty() {
+                            ui.add_space(if compact_h { 6.0 } else { 10.0 });
+                            let (want_log, want_stop) =
+                                self.home_sessions_strip(ui, width, &row_sessions);
+                            if want_log.is_some() {
+                                log_session = want_log;
+                            }
+                            if want_stop.is_some() {
+                                stop_session = want_stop;
+                            }
+                        }
+
                         ui.add_space(if compact_h { 8.0 } else { 14.0 });
 
-                        // 三栏摘要卡片：独立轻表面，悬停边框微亮，整卡可点。
+                        // 三栏摘要卡片：首卡支持本地世界或常用服务器直连，且窄窗下双行同步截断防撞车。
                         let card_gap = 12.0;
                         let cell_w = (width - card_gap * 2.0) / 3.0;
                         let (cells, _) =
                             ui.allocate_exact_size(egui::vec2(width, 86.0), egui::Sense::hover());
-                        let (world_main, world_sub) = match &cache.latest_world {
-                            Some(world) => (short_text(&world.name, 14), human_age(world.modified)),
-                            None => ("还没有世界".to_string(), "进游戏后显示".to_string()),
+                        let (first_kicker, first_main, first_sub) = match (
+                            &cache.latest_world,
+                            &quick_server,
+                        ) {
+                            (Some(world), _) => (
+                                "最近世界",
+                                world.name.clone(),
+                                if let Some(who) = &quick_world_busy {
+                                    format!("{who} 正在游玩")
+                                } else {
+                                    human_age(world.modified)
+                                },
+                            ),
+                            (None, Some(server)) => (
+                                "常用服务器",
+                                server.name.clone(),
+                                server.address.clone(),
+                            ),
+                            (None, None) => (
+                                "最近世界",
+                                "还没有世界".to_string(),
+                                "进游戏后显示".to_string(),
+                            ),
                         };
                         let (content_main, content_sub) = if ring_data.update_names.is_empty() {
                             (
@@ -491,7 +550,7 @@ impl App {
                         };
                         let content_highlight = !ring_data.update_names.is_empty();
                         for (index, (glyph, kicker, main, sub, accent_val)) in [
-                            (MiniGlyph::World, "最近世界", world_main, world_sub, false),
+                            (MiniGlyph::World, first_kicker, first_main, first_sub, false),
                             (
                                 MiniGlyph::Blocks,
                                 "内容",
@@ -509,15 +568,9 @@ impl App {
                                     + egui::vec2((cell_w + card_gap) * index as f32, 0.0),
                                 egui::vec2(cell_w, cells.height()),
                             );
-                            let enter = (index == 0).then_some(quick_world.as_ref()).flatten().map(
-                                |world| {
-                                    let button = egui::Rect::from_center_size(
-                                        egui::pos2(rect.right() - 48.0, rect.center().y + 6.0),
-                                        egui::vec2(68.0, 28.0),
-                                    );
-                                    (button, world)
-                                },
-                            );
+                            let has_btn = index == 0
+                                && (cell_w - 106.0) >= 72.0
+                                && (quick_world.is_some() || quick_server.is_some());
                             let cell = summary_cell(
                                 ui,
                                 rect,
@@ -526,17 +579,46 @@ impl App {
                                 &main,
                                 &sub,
                                 accent_val,
-                                enter.is_none(),
+                                !has_btn,
                             );
                             let mut on_button = false;
-                            if let Some((button, world)) = enter {
+                            if has_btn {
+                                let button = egui::Rect::from_center_size(
+                                    egui::pos2(rect.right() - 48.0, rect.center().y + 6.0),
+                                    egui::vec2(68.0, 28.0),
+                                );
                                 let mut child =
                                     ui.new_child(egui::UiBuilder::new().max_rect(button));
-                                let response = small_accent_play(&mut child, "进入")
-                                    .on_hover_text(format!("开始游戏，直接进「{world}」"));
-                                on_button = response.hovered();
-                                if response.clicked() {
-                                    enter_world = true;
+                                if let Some(world) = &quick_world {
+                                    let disabled_tip = quick_world_busy.as_ref().map(|who| {
+                                        format!(
+                                            "「{who}」正在游玩「{world}」，如需联机请先启动到主菜单再进局域网"
+                                        )
+                                    });
+                                    let resp = if let Some(tip) = disabled_tip {
+                                        child
+                                            .add_enabled_ui(false, |ui| small_accent_play(ui, "进入"))
+                                            .response
+                                            .on_disabled_hover_text(tip)
+                                    } else {
+                                        let r = small_accent_play(&mut child, "进入")
+                                            .on_hover_text(format!("开始游戏，直接进「{world}」"));
+                                        if r.clicked() {
+                                            enter_world = true;
+                                        }
+                                        r
+                                    };
+                                    on_button = resp.hovered();
+                                } else if let Some(server) = &quick_server {
+                                    let r = small_accent_play(&mut child, "直连")
+                                        .on_hover_text(format!(
+                                            "开始游戏并直连服务器 {}",
+                                            server.address
+                                        ));
+                                    on_button = r.hovered();
+                                    if r.clicked() {
+                                        connect_server = Some(server.address.clone());
+                                    }
                                 }
                             }
                             if cell.clicked() && !on_button {
@@ -553,33 +635,58 @@ impl App {
                 });
             });
 
+        // 锚点多开浮层
+        if self.home.multi_open {
+            if let Some(anchor) = multi_anchor {
+                self.multi_launch_popover(ui.ctx(), anchor, &row, &resolved_player);
+            } else {
+                self.home.multi_open = false;
+                self.home.temp_offline_open = false;
+            }
+        }
+
         if let Some(id) = chosen {
             self.selected = Some(id);
             self.play.stop_confirm = None;
+            self.home.multi_open = false;
+            self.home.temp_offline_open = false;
         }
-        match stop {
-            Some(true) => self.stop_game(&row.id),
-            Some(false) => self.play.stop_confirm = None,
-            None => {}
+        if let Some(id) = log_session {
+            self.open_game_log(id);
+        }
+        if let Some(id) = stop_session {
+            self.stop_game(id);
         }
         if enter_world && let Some(world) = quick_world {
             self.launch_row(&row, Some(launch::QuickPlay::World(world)));
         }
+        if let Some(addr) = connect_server {
+            self.launch_row(&row, Some(launch::QuickPlay::Server(addr)));
+        }
         match clicked_layer {
-            Some(rings::Layer::Core) => primary = true,
+            Some(rings::Layer::Core) => {
+                if running {
+                    if let Some((id, _)) = first_session {
+                        self.open_game_log(id);
+                    }
+                } else if row.health.missing > 0 {
+                    primary_action = Some(HomePrimaryAction::Repair);
+                } else {
+                    primary_action = Some(HomePrimaryAction::LaunchDefault);
+                }
+            }
             Some(rings::Layer::Files) => open_manage = true,
             Some(rings::Layer::Mods) => open_content = true,
             Some(rings::Layer::Saves) => open_saves = true,
             None => {}
         }
-        if primary {
-            if running {
-                self.open_game_log(&row.id);
-            } else if row.health.missing > 0 {
-                self.start_repair(row.clone());
-            } else {
-                self.start_launch();
+        match primary_action {
+            Some(HomePrimaryAction::Repair) => self.start_repair(row.clone()),
+            Some(HomePrimaryAction::LaunchDefault) => self.start_launch(),
+            Some(HomePrimaryAction::LaunchResolved(acc_id)) => {
+                self.launch_row_with(&row, acc_id, None, false);
             }
+            None => {}
         }
         if open_manage {
             self.nav_go(Nav::Versions);
@@ -592,7 +699,321 @@ impl App {
         }
     }
 
-    /// 这个版本能不能启动后直接进世界。要读版本文件，结果按版本记着，列表刷新时清掉。
+    fn home_sessions_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        sessions: &[(launch::SessionId, SessionPlayer, String)],
+    ) -> (Option<launch::SessionId>, Option<launch::SessionId>) {
+        let mut open_log = None;
+        let mut do_stop = None;
+        let faces: Vec<Option<(egui::TextureHandle, f64)>> = sessions
+            .iter()
+            .map(|(_, p, _)| self.face(ui.ctx(), p.skin.as_deref()))
+            .collect();
+        let frame_resp = egui::Frame::new()
+            .fill(t::surface())
+            .stroke(egui::Stroke::new(1.0, t::hairline()))
+            .corner_radius(motion::R_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.set_width((width - 24.0).max(200.0));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (idx, ((sid, player, status), face)) in sessions.iter().zip(&faces).enumerate()
+                {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 42.0),
+                        egui::Sense::hover(),
+                    );
+                    if idx + 1 < sessions.len() {
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rect.left() + 4.0, rect.bottom()),
+                                egui::pos2(rect.right() - 4.0, rect.bottom()),
+                            ],
+                            egui::Stroke::new(1.0, t::hairline()),
+                        );
+                    }
+                    let confirming = self.play.stop_confirm == Some(*sid);
+                    let right_reserve = if confirming { 142.0 } else { 112.0 };
+                    ui.painter().circle_filled(
+                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                        3.5,
+                        t::ok(),
+                    );
+                    let avatar = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + 28.0, rect.center().y),
+                        egui::vec2(20.0, 20.0),
+                    );
+                    draw_avatar_faded(
+                        ui.ctx(),
+                        ui.painter(),
+                        avatar,
+                        &player.name,
+                        face.as_ref().map(|(tex, _)| tex),
+                        face.as_ref().map(|(_, at)| *at),
+                    );
+                    let text_left = rect.left() + 46.0;
+                    let text_w = (rect.width() - 46.0 - right_reserve - 8.0).max(60.0);
+                    let label = format!("{} · {status}", player.name);
+                    let font = egui::FontId::proportional(13.0);
+                    ui.painter().text(
+                        egui::pos2(text_left, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        elide_middle(ui, &label, &font, text_w),
+                        font,
+                        t::ink(),
+                    );
+                    let btn_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.right() - right_reserve, rect.top()),
+                        rect.right_bottom(),
+                    );
+                    let mut right = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("hs_row", sid.0))
+                            .max_rect(btn_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    );
+                    right.spacing_mut().item_spacing.x = 6.0;
+                    if confirming {
+                        if tiny_button(&mut right, "取消").clicked() {
+                            self.play.stop_confirm = None;
+                        }
+                        if danger_tiny(&mut right, "确认结束").clicked() {
+                            do_stop = Some(*sid);
+                        }
+                    } else {
+                        if tiny_button(&mut right, "结束").clicked() {
+                            self.play.stop_confirm = Some(*sid);
+                        }
+                        if tiny_button(&mut right, "日志").clicked() {
+                            open_log = Some(*sid);
+                        }
+                    }
+                }
+            })
+            .response;
+        motion::rim_top(ui.painter(), frame_resp.rect, motion::R_CARD);
+        (open_log, do_stop)
+    }
+
+    fn multi_launch_popover(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: egui::Rect,
+        row: &Row,
+        current_player: &SessionPlayer,
+    ) {
+        let pop_w = 276.0;
+        let other_accounts: Vec<nailong_core::accounts::Account> = self
+            .accounts
+            .list
+            .iter()
+            .filter(|a| {
+                !self.is_account_running_on_row(&row.id, &launch::AccountKey::from_account(a))
+            })
+            .cloned()
+            .collect();
+        let faces: Vec<Option<(egui::TextureHandle, f64)>> = other_accounts
+            .iter()
+            .map(|a| self.face(ctx, a.skin.as_deref()))
+            .collect();
+        let screen = ctx.content_rect();
+        let (pivot, pos, max_h) = place_anchored_popover(screen, anchor, pop_w, 340.0);
+        let pop_id = egui::Id::unique("home_multi_launch_popover");
+        let enter = transition::modal_enter(ctx, pop_id);
+        let mut launch_acc: Option<String> = None;
+        let mut launch_temp: Option<String> = None;
+        let mut force_dup = false;
+
+        let area = egui::Area::new(pop_id)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .pivot(pivot)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(t::surface())
+                    .stroke(egui::Stroke::new(1.0, t::hairline()))
+                    .corner_radius(motion::R_MODAL)
+                    .shadow(t::modal_shadow())
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 16.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("multi_pop_scroll")
+                            .max_height((max_h - 16.0).max(0.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if !other_accounts.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("用其他账户启动")
+                                                .size(12.0)
+                                                .color(t::dim()),
+                                        );
+                                    });
+                                    ui.add_space(2.0);
+                                    for (acc, face) in other_accounts.iter().zip(&faces) {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 38.0),
+                                            egui::Sense::click(),
+                                        );
+                                        list_row_fill(ui, rect, false, &resp);
+                                        let icon = egui::Rect::from_center_size(
+                                            egui::pos2(rect.left() + 19.0, rect.center().y),
+                                            egui::vec2(22.0, 22.0),
+                                        );
+                                        draw_avatar_faded(
+                                            ctx,
+                                            ui.painter(),
+                                            icon,
+                                            &acc.name,
+                                            face.as_ref().map(|(t, _)| t),
+                                            face.as_ref().map(|(_, at)| *at),
+                                        );
+                                        let name_font = egui::FontId::proportional(13.5);
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 38.0, rect.center().y - 7.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            elide_middle(
+                                                ui,
+                                                &acc.name,
+                                                &name_font,
+                                                rect.width() - 48.0,
+                                            ),
+                                            name_font,
+                                            t::ink(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 38.0, rect.center().y + 9.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            acc.kind_short(),
+                                            egui::FontId::proportional(11.5),
+                                            t::dim(),
+                                        );
+                                        if resp.clicked() {
+                                            launch_acc = Some(acc.id.clone());
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                }
+
+                                // 内联临时离线号
+                                if !self.home.temp_offline_open {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 34.0),
+                                        egui::Sense::click(),
+                                    );
+                                    list_row_fill(ui, rect, false, &resp);
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        "＋ 用临时离线号启动…",
+                                        egui::FontId::proportional(13.0),
+                                        t::accent(),
+                                    );
+                                    if resp.clicked() {
+                                        self.home.temp_offline_open = true;
+                                        self.home.temp_offline_fresh = true;
+                                        self.home.temp_offline_name =
+                                            suggest_offline_name(&current_player.name);
+                                    }
+                                } else {
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(4.0);
+                                        let field = text_field(
+                                            ui,
+                                            &mut self.home.temp_offline_name,
+                                            "离线玩家名",
+                                            (pop_w - 92.0).max(120.0),
+                                        );
+                                        if self.home.temp_offline_fresh {
+                                            field.request_focus();
+                                            self.home.temp_offline_fresh = false;
+                                        }
+                                        let enter_key = field.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let go_clicked = small_accent(ui, "启动").clicked();
+                                        if (enter_key || go_clicked)
+                                            && !self.home.temp_offline_name.trim().is_empty()
+                                        {
+                                            launch_temp = Some(
+                                                self.home.temp_offline_name.trim().to_string(),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(2.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 40.0),
+                                    egui::Sense::click(),
+                                );
+                                list_row_fill(ui, rect, false, &resp);
+                                let font = egui::FontId::proportional(12.5);
+                                let label = format!("仍以「{}」再开一个", current_player.name);
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0, rect.center().y - 7.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    elide_middle(ui, &label, &font, rect.width() - 20.0),
+                                    font,
+                                    t::sub(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0, rect.center().y + 9.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    "可分别进不同单人世界",
+                                    egui::FontId::proportional(11.0),
+                                    t::dim(),
+                                );
+                                if resp
+                                    .on_hover_text(
+                                        "同 ID 不能同时进同一服务器或局域网，可分别进不同单人世界",
+                                    )
+                                    .clicked()
+                                {
+                                    force_dup = true;
+                                }
+                            });
+                    })
+                    .response;
+                motion::rim_top(ui.painter(), frame.rect, motion::R_MODAL);
+            });
+        transition::finish_modal(ctx, pop_id, area.response.layer_id, enter, 0.0, false);
+
+        let pointer_in_anchor = ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| anchor.contains(p));
+        if (area.response.clicked_elsewhere() && !pointer_in_anchor) || escape_pressed(ctx) {
+            self.home.multi_open = false;
+            self.home.temp_offline_open = false;
+        }
+        if let Some(acc_id) = launch_acc {
+            self.home.multi_open = false;
+            self.home.temp_offline_open = false;
+            self.launch_row_with(row, Some(acc_id), None, false);
+        } else if let Some(name) = launch_temp {
+            self.home.multi_open = false;
+            self.home.temp_offline_open = false;
+            match self.ensure_offline_account_preserving_current(&name) {
+                Ok(id) => self.launch_row_with(row, Some(id), None, false),
+                Err(e) => self.error = Some(e),
+            }
+        } else if force_dup {
+            self.home.multi_open = false;
+            self.home.temp_offline_open = false;
+            self.launch_row_with(row, current_player.account_id.clone(), None, true);
+        }
+    }
+
+    /// 这个版本能不能启动后直接进世界/服务器。要读版本文件，结果按版本记着，列表刷新时清掉。
     pub(crate) fn quick_play_ok(&mut self, row: &Row) -> bool {
         if let Some(known) = self.home.quick_play.get(&row.id) {
             return *known;
@@ -602,8 +1023,7 @@ impl App {
         ok
     }
 
-    /// 启动台的「切换版本」：列出版本名（最近玩过的在前），带游戏版本和加载器；
-    /// 正在运行的前面有圆点。版本多的时候能搜。返回选中的版本。
+    /// 启动台的「切换版本」：平滑锚点浮层 + 自动聚焦搜索 + 运行实例计数徽章。
     pub(crate) fn version_switcher(
         &mut self,
         ui: &mut egui::Ui,
@@ -611,67 +1031,108 @@ impl App {
         current: &Row,
     ) -> Option<String> {
         let mut chosen = None;
-        let running: HashSet<&str> = self
-            .play
-            .sessions
-            .iter()
-            .map(|session| session.row_id.as_str())
-            .collect();
-        ui.spacing_mut().interact_size.y = 40.0;
-        let searchable = rows.len() > 8;
-        let query = self.home.switch_query.trim().to_lowercase();
-        let response = egui::ComboBox::from_id_salt("home_version_switch")
-            .selected_text(egui::RichText::new("切换版本").size(14.0))
-            .width(96.0)
-            .height(320.0)
-            .show_ui(ui, |ui| {
-                ui.set_min_width(280.0);
-                if searchable {
-                    let field = search_field(ui, &mut self.home.switch_query, "搜索版本", 252.0);
-                    if !field.has_focus() && self.home.switch_query.is_empty() {
-                        field.request_focus();
-                    }
-                    ui.add_space(4.0);
-                }
-                let mut shown = 0;
-                for item in rows {
-                    let kind = row_kind(item);
-                    if !query.is_empty()
-                        && !item.id.to_lowercase().contains(&query)
-                        && !kind.to_lowercase().contains(&query)
-                    {
-                        continue;
-                    }
-                    shown += 1;
-                    if switch_row(
-                        ui,
-                        &item.id,
-                        &kind,
-                        item.id == current.id,
-                        running.contains(item.id.as_str()),
-                    )
-                    .clicked()
-                    {
-                        chosen = Some(item.id.clone());
-                    }
-                }
-                if shown == 0 {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("没有符合的版本")
-                            .size(13.0)
-                            .color(t::dim()),
-                    );
-                    ui.add_space(6.0);
-                }
-            });
-        if response.inner.is_none() {
-            // 列表关着：下次打开从头搜。
-            self.home.switch_query.clear();
+        let btn_resp = motion::secondary_sized(ui, "切换版本 ▾", true, 104.0, 40.0, 14.0);
+        let anchor = btn_resp.rect;
+        if btn_resp.clicked() {
+            self.home.switch_open = !self.home.switch_open;
+            self.home.switch_fresh = self.home.switch_open;
+            self.home.multi_open = false;
+            self.home.temp_offline_open = false;
+            if !self.home.switch_open {
+                self.home.switch_query.clear();
+            }
         }
-        if chosen.is_some() {
+        if !self.home.switch_open {
+            return None;
+        }
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for s in &self.play.sessions {
+            *counts.entry(s.row_id.as_str()).or_insert(0) += 1;
+        }
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let pop_w = 296.0;
+        let (pivot, pos, max_h) = place_anchored_popover(screen, anchor, pop_w, 340.0);
+        let pop_id = egui::Id::unique("home_version_switch_popover");
+        let enter = transition::modal_enter(&ctx, pop_id);
+        let query = self.home.switch_query.trim().to_lowercase();
+
+        let area = egui::Area::new(pop_id)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .pivot(pivot)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(t::surface())
+                    .stroke(egui::Stroke::new(1.0, t::hairline()))
+                    .corner_radius(motion::R_MODAL)
+                    .shadow(t::modal_shadow())
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 16.0);
+                        let field =
+                            search_field(ui, &mut self.home.switch_query, "搜索版本", pop_w - 16.0);
+                        if self.home.switch_fresh {
+                            field.request_focus();
+                            self.home.switch_fresh = false;
+                        }
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("home_switch_list")
+                            .max_height((max_h - 56.0).max(0.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let mut shown = 0;
+                                for item in rows {
+                                    let kind = row_kind(item);
+                                    if !query.is_empty()
+                                        && !item.id.to_lowercase().contains(&query)
+                                        && !kind.to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    let running_count =
+                                        counts.get(item.id.as_str()).copied().unwrap_or(0);
+                                    if switch_row(
+                                        ui,
+                                        &item.id,
+                                        &kind,
+                                        item.id == current.id,
+                                        running_count,
+                                    )
+                                    .clicked()
+                                    {
+                                        chosen = Some(item.id.clone());
+                                    }
+                                }
+                                if shown == 0 {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("没有符合的版本")
+                                            .size(13.0)
+                                            .color(t::dim()),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    })
+                    .response;
+                motion::rim_top(ui.painter(), frame.rect, motion::R_MODAL);
+            });
+        transition::finish_modal(&ctx, pop_id, area.response.layer_id, enter, 0.0, false);
+
+        let pointer_in_anchor = ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| anchor.contains(p));
+        if chosen.is_some()
+            || (area.response.clicked_elsewhere() && !pointer_in_anchor)
+            || escape_pressed(&ctx)
+        {
+            self.home.switch_open = false;
             self.home.switch_query.clear();
-            ui.close();
         }
         chosen.filter(|id| id != &current.id)
     }
@@ -701,6 +1162,7 @@ impl App {
             latest_snapshot = latest_snapshot.max(latest);
         }
         let latest_world = worlds.pop();
+        let servers = nailong_core::shots::saved_servers(game_dir);
         let mod_entries = index
             .entries
             .iter()
@@ -712,6 +1174,7 @@ impl App {
             mods: count(mods::ContentKind::Mod),
             packs: count(mods::ContentKind::ResourcePack),
             latest_world,
+            servers,
             mod_entries,
             snapshots: snapshot_count,
             latest_snapshot,
@@ -720,8 +1183,7 @@ impl App {
         cache
     }
 
-    /// 启动台先用索引里的数字，后台核对一遍内容目录（只看大小和修改时间，没变的不打开），
-    /// 结果回来就更新。返回 true 表示刚更新过缓存。
+    /// 启动台先用索引里的数字，后台核对一遍内容目录，结果回来就更新。
     pub(crate) fn verify_home_content(&mut self, ctx: &egui::Context, row: &Row) -> bool {
         if let Some((id, rx)) = &self.home.scan {
             match rx.try_recv() {
@@ -777,7 +1239,6 @@ impl App {
         false
     }
 
-    /// 把缓存和当前任务整理成状态圆环要显示的数据。
     pub(crate) fn ring_data(&self, row: &Row, cache: &HomeCache) -> rings::Data {
         let updates: Vec<&installed::UpdateCandidate> = if self
             .content
@@ -811,8 +1272,8 @@ impl App {
             rings::State::Ready
         };
         rings::Data {
+            version_key: transition::hash_u64(&row.id),
             state,
-            // 健康检查没有总文件数，这里只表达“缺得越多缺口越大”。
             fraction: 1.0 - missing as f32 / (missing as f32 + 60.0),
             missing: missing as usize,
             progress_detail: String::new(),
@@ -827,9 +1288,25 @@ impl App {
     }
 }
 
-/// 启动台的大标题，以及它是不是玩家起的名字。默认名字（`1.21.1`、`1.21.1 NeoForge`）和别的
-/// 启动器那种 `neoforge-21.1.209` 只显示游戏版本，加载器写在上面一行；整合包显示整合包的名字；
-/// 玩家自己起的名字原样显示。
+enum HomePrimaryAction {
+    Repair,
+    LaunchDefault,
+    LaunchResolved(Option<String>),
+}
+
+fn suggest_offline_name(base: &str) -> String {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return "Player2".into();
+    }
+    if trimmed.len() <= 14 {
+        format!("{trimmed}_2")
+    } else {
+        "Player2".into()
+    }
+}
+
+/// 启动台的大标题，以及它是不是玩家起的名字。
 pub(crate) fn home_title(row: &Row) -> (String, bool) {
     if let Some(pack) = &row.pack {
         return (pack.clone(), true);
@@ -842,7 +1319,6 @@ pub(crate) fn home_title(row: &Row) -> (String, bool) {
         LoaderKind::NeoForge => "neoforge",
         LoaderKind::Forge => "forge",
     };
-    // `fabric-loader-0.16.10-1.21.1`、`1.21.1-forge-52.1.0`：去掉加载器的名字只剩版本号。
     let only_versions = |text: &str| {
         text.chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
@@ -881,7 +1357,6 @@ pub(crate) fn fit_title(ui: &egui::Ui, text: &str, max_width: f32) -> (f32, bool
     if size >= MIN {
         (size, false)
     } else {
-        // 两行能放下的最大字号，留一点余量给断行位置。
         (
             (MAX * 2.0 * max_width / measured * 0.9)
                 .floor()
@@ -891,19 +1366,26 @@ pub(crate) fn fit_title(ui: &egui::Ui, text: &str, max_width: f32) -> (f32, bool
     }
 }
 
-/// 「切换版本」里的一行：版本名一行，游戏版本和加载器一行；正在运行的前面一个圆点。
+/// 「切换版本」里的一行：运行中的版本显示绿点与实例数徽章。
 fn switch_row(
     ui: &mut egui::Ui,
     name: &str,
     kind: &str,
     active: bool,
-    running: bool,
+    running_count: usize,
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
     list_row_fill(ui, rect, active, &response);
     let left = rect.left() + 12.0;
-    let text_w = rect.width() - 24.0 - if running { 14.0 } else { 0.0 };
+    let badge_reserve = if running_count > 1 {
+        36.0
+    } else if running_count == 1 {
+        18.0
+    } else {
+        0.0
+    };
+    let text_w = (rect.width() - 24.0 - badge_reserve).max(60.0);
     let name_font = egui::FontId::proportional(14.0);
     let kind_font = egui::FontId::proportional(12.0);
     ui.painter().text(
@@ -920,21 +1402,37 @@ fn switch_row(
         kind_font,
         t::dim(),
     );
-    if running {
-        ui.painter().circle_filled(
-            egui::pos2(rect.right() - 14.0, rect.center().y),
-            4.0,
-            t::accent(),
-        );
+    if running_count > 0 {
+        let dot_x = if running_count > 1 {
+            rect.right() - 32.0
+        } else {
+            rect.right() - 14.0
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(dot_x, rect.center().y), 3.8, t::ok());
+        if running_count > 1 {
+            let badge = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 16.0, rect.center().y),
+                egui::vec2(20.0, 17.0),
+            );
+            ui.painter().rect_filled(badge, 8, t::tint(t::ok(), 0.16));
+            ui.painter().text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                running_count.to_string(),
+                egui::FontId::proportional(11.0),
+                t::ok(),
+            );
+        }
     }
-    if running {
-        response.on_hover_text("正在运行")
+    if running_count > 0 {
+        response.on_hover_text(format!("{running_count} 个实例运行中"))
     } else {
         response
     }
 }
 
-/// 启动台的一张摘要卡片：轻表面 + 单色微图标 + 三层信息层级 + 悬停边框提亮与微位移箭头。
+/// 启动台的一张摘要卡片：轻表面 + 单色微图标 + 微按压反馈 + 窄窗双行安全截断。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn summary_cell(
     ui: &mut egui::Ui,
@@ -952,24 +1450,31 @@ pub(crate) fn summary_cell(
         egui::Sense::click(),
     );
     let hover = motion::hover_amount(ui, response.id.with("hover"), response.hovered());
-    let fill = if response.is_pointer_button_down_on() {
-        motion::mix(t::wash(), t::control(), 0.25)
-    } else {
-        motion::mix(t::surface(), t::wash(), 0.7 * hover)
-    };
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.55 * press, 0.35 * press));
+    let base_fill = motion::mix(t::surface(), t::wash(), 0.7 * hover);
+    let fill = motion::mix(base_fill, motion::mix(t::wash(), t::control(), 0.25), press);
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R_CARD,
         fill,
-        egui::Stroke::new(1.0, motion::mix(t::hairline(), t::control(), hover)),
+        egui::Stroke::new(
+            1.0,
+            motion::mix(t::hairline(), t::control(), hover.max(press)),
+        ),
         egui::StrokeKind::Inside,
     );
-    motion::rim_top(ui.painter(), rect, motion::R_CARD);
-    let left = rect.left() + 16.0;
+    motion::rim_top(ui.painter(), paint_rect, motion::R_CARD);
+    let left = paint_rect.left() + 16.0;
     let kicker_color = motion::mix(t::dim(), t::sub(), hover);
     mini_glyph(
         ui.painter(),
-        egui::pos2(left + 5.5, rect.top() + 19.0),
+        egui::pos2(left + 5.5, paint_rect.top() + 19.0),
         glyph,
         if accent_main {
             t::accent()
@@ -978,7 +1483,7 @@ pub(crate) fn summary_cell(
         },
     );
     ui.painter().text(
-        egui::pos2(left + 17.0, rect.top() + 13.0),
+        egui::pos2(left + 17.0, paint_rect.top() + 13.0),
         egui::Align2::LEFT_TOP,
         kicker,
         egui::FontId::proportional(12.0),
@@ -986,7 +1491,10 @@ pub(crate) fn summary_cell(
     );
     if show_chevron {
         ui.painter().text(
-            egui::pos2(rect.right() - 14.0 + hover * 2.5, rect.top() + 12.0),
+            egui::pos2(
+                paint_rect.right() - 14.0 + hover * 2.5,
+                paint_rect.top() + 12.0,
+            ),
             egui::Align2::RIGHT_TOP,
             "›",
             egui::FontId::proportional(15.0),
@@ -995,37 +1503,41 @@ pub(crate) fn summary_cell(
     }
     let main_color = if accent_main { t::accent() } else { t::ink() };
     let main_font = egui::FontId::new(15.0, bold_family());
-    let max_main_w = if show_chevron {
-        rect.width() - 32.0
+    let sub_font = egui::FontId::proportional(12.5);
+    let max_text_w = if show_chevron {
+        (paint_rect.width() - 32.0).max(72.0)
     } else {
-        (rect.width() - 104.0).max(80.0)
+        (paint_rect.width() - 106.0).max(72.0)
     };
     ui.painter().text(
-        egui::pos2(left, rect.top() + 34.0),
+        egui::pos2(left, paint_rect.top() + 34.0),
         egui::Align2::LEFT_TOP,
-        elide_middle(ui, main, &main_font, max_main_w),
+        elide_middle(ui, main, &main_font, max_text_w),
         main_font,
         main_color,
     );
     ui.painter().text(
-        egui::pos2(left, rect.top() + 58.0),
+        egui::pos2(left, paint_rect.top() + 58.0),
         egui::Align2::LEFT_TOP,
-        sub,
-        egui::FontId::proportional(12.5),
+        elide_middle(ui, sub, &sub_font, max_text_w),
+        sub_font,
         t::sub(),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 启动台：摘要缓存、后台核对和截图墙。
+/// 启动台：摘要缓存、后台核对、多开与切版本浮层。
+#[derive(Default)]
 pub(crate) struct HomeState {
     pub(crate) cache: Option<HomeCache>,
-    /// 启动台在后台核对内容目录：(版本行 id, 结果)。索引可能是旧的或从没扫过。
     pub(crate) scan: Option<(String, mpsc::Receiver<Vec<installed::InstalledEntry>>)>,
-    /// 这一轮缓存里已经核对过的版本行。
     pub(crate) verified: Option<String>,
-    /// 每个版本能不能启动后直接进世界（读版本文件得出，列表刷新时清掉）。
     pub(crate) quick_play: HashMap<String, bool>,
-    /// 「切换版本」里的搜索词。
     pub(crate) switch_query: String,
+    pub(crate) switch_open: bool,
+    pub(crate) switch_fresh: bool,
+    pub(crate) multi_open: bool,
+    pub(crate) temp_offline_open: bool,
+    pub(crate) temp_offline_fresh: bool,
+    pub(crate) temp_offline_name: String,
 }

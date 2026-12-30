@@ -57,6 +57,7 @@ impl App {
         let modal_id = egui::Id::unique("bench_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(elevated_modal_frame())
             .show(ctx, |ui| {
@@ -412,6 +413,7 @@ impl App {
         let modal_id = egui::Id::unique("settings_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(
                 egui::Frame::new()
@@ -601,7 +603,14 @@ impl App {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
                 let name = current.as_ref().map_or("?", |a| a.name.as_str());
-                draw_avatar(ui.painter(), rect, name, face.as_ref());
+                draw_avatar_faded(
+                    ui.ctx(),
+                    ui.painter(),
+                    rect,
+                    name,
+                    face.as_ref().map(|(t, _)| t),
+                    face.as_ref().map(|(_, at)| *at),
+                );
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -859,7 +868,7 @@ impl App {
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(match &self.play.last {
+                    egui::RichText::new(match self.play.records.front() {
                         Some(last) => format!("最近一次启动：{}", short_text(&last.label, 24)),
                         None => format!("启动器记录 {} 条", self.log.len()),
                     })

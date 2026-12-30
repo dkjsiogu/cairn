@@ -221,9 +221,11 @@ impl App {
             self.gallery.shots = Some(Shots::new(ctx, self.root.clone()));
             self.gallery.stale = true;
         }
-        let now = ctx.input(|i| i.time);
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let on_shot_page = matches!(self.page, Page::Shots | Page::Home);
         let playing = self.any_game();
-        let dirs = if self.gallery.stale || playing {
+        let should_poll = playing && !minimized && on_shot_page;
+        let dirs = if (self.gallery.stale && !minimized) || should_poll {
             Some(self.shot_dirs())
         } else {
             None
@@ -232,9 +234,13 @@ impl App {
             return;
         };
         shots.sync(ctx);
-        // 游戏开着时几秒看一次，新截的图回到窗口就在；平时只在需要时列。
+        // 仅在窗口未最小化且停留在首页/截图页时每 4 秒轮询新截图；切页或切回窗口由 `stale` 立刻刷新。
+        let due = self.gallery.stale
+            || shots
+                .age()
+                .is_none_or(|elapsed| elapsed >= Duration::from_secs(4));
         if let Some(dirs) = dirs
-            && (self.gallery.stale || shots.age(now) > 4.0)
+            && due
         {
             if self.gallery.stale {
                 let mut names = HashMap::new();
@@ -246,7 +252,7 @@ impl App {
             self.gallery.stale = false;
             shots.rescan(ctx, dirs);
         }
-        if playing {
+        if should_poll {
             ctx.request_repaint_after(Duration::from_secs(4));
         }
         for event in shots.take_events() {
@@ -296,7 +302,7 @@ impl App {
             .collect();
         let mut out = HashMap::new();
         for (name, skin) in accounts {
-            if let Some(face) = self.face(ctx, skin.as_deref()) {
+            if let Some((face, _)) = self.face(ctx, skin.as_deref()) {
                 out.insert(name, face);
             }
         }

@@ -157,6 +157,13 @@ pub fn content_tab_toned(
     let w = (galley.size().x + badge_w + 22.0).max(54.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
     let hover = motion::hover_amount(ui, response.id.with("seg_hover"), response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("seg_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
     if active {
         let key = transition::hash_u64(&label);
         ui.ctx().data_mut(|d| {
@@ -165,26 +172,29 @@ pub fn content_tab_toned(
                 Some((key, rect)),
             )
         });
-    } else if hover > 0.0 {
-        ui.painter()
-            .rect_filled(rect, motion::R, t::tint(t::wash(), 0.65 * hover));
+    } else if hover > 0.0 || press > 0.0 {
+        ui.painter().rect_filled(
+            paint_rect,
+            motion::R,
+            t::tint(t::wash(), (0.65 * hover).max(0.85 * press)),
+        );
     }
     let content_w = galley.size().x + badge_w;
-    let x = rect.center().x - content_w * 0.5;
+    let x = paint_rect.center().x - content_w * 0.5;
     let color = if active {
         t::ink()
     } else {
-        motion::mix(t::sub(), t::ink(), hover)
+        motion::mix(t::sub(), t::ink(), hover.max(press))
     };
     ui.painter().galley(
-        egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+        egui::pos2(x, paint_rect.center().y - galley.size().y * 0.5),
         galley,
         color,
     );
     if let Some(bg) = badge_galley {
         let bw = (bg.size().x + 10.0).max(20.0);
         let br = egui::Rect::from_center_size(
-            egui::pos2(x + content_w - bw * 0.5, rect.center().y),
+            egui::pos2(x + content_w - bw * 0.5, paint_rect.center().y),
             egui::vec2(bw, 17.0),
         );
         let pill_fill = if let Some(custom) = badge_tone {
@@ -320,16 +330,23 @@ pub fn small_accent_play(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let w = (galley.size().x + 30.0).max(64.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
     let hover = motion::hover_amount(ui, response.id.with("splay_hover"), response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("splay_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R,
-        t::tint(t::accent(), 0.13 + 0.10 * hover),
-        egui::Stroke::new(1.0, t::tint(t::accent(), 0.58 + 0.28 * hover)),
+        t::tint(t::accent(), 0.13 + 0.10 * hover + 0.09 * press),
+        egui::Stroke::new(1.0, t::tint(t::accent(), 0.58 + 0.28 * hover.max(press))),
         egui::StrokeKind::Inside,
     );
     let content_w = 8.0 + 5.0 + galley.size().x;
-    let left = rect.center().x - content_w * 0.5;
-    let c = egui::pos2(left + 3.5, rect.center().y);
+    let left = paint_rect.center().x - content_w * 0.5;
+    let c = egui::pos2(left + 3.5, paint_rect.center().y);
     ui.painter().add(egui::Shape::convex_polygon(
         vec![
             c + egui::vec2(-2.5, -4.0),
@@ -340,7 +357,7 @@ pub fn small_accent_play(ui: &mut egui::Ui, text: &str) -> egui::Response {
         egui::Stroke::NONE,
     ));
     ui.painter().galley(
-        egui::pos2(left + 13.0, rect.center().y - galley.size().y * 0.5),
+        egui::pos2(left + 13.0, paint_rect.center().y - galley.size().y * 0.5),
         galley,
         t::accent(),
     );
@@ -400,23 +417,30 @@ pub fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let w = (galley.size().x + 22.0).max(40.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
     let hover = motion::hover_amount(ui, response.id.with("chip_hover"), response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("chip_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
     let (fill, border, color) = if selected {
         (
-            t::tint(t::accent(), 0.14),
-            t::tint(t::accent(), 0.62),
+            t::tint(t::accent(), 0.14 + 0.08 * press),
+            t::tint(t::accent(), 0.62 + 0.22 * press),
             t::ink(),
         )
-    } else if response.is_pointer_button_down_on() {
-        (t::wash(), t::control(), t::ink())
     } else {
+        let base_fill = motion::mix(t::tint(t::surface(), 0.55), t::wash(), hover);
+        let base_border = motion::mix(t::hairline(), t::control(), hover);
         (
-            motion::mix(t::tint(t::surface(), 0.55), t::wash(), hover),
-            motion::mix(t::hairline(), t::control(), hover),
-            motion::mix(t::sub(), t::ink(), hover),
+            motion::mix(base_fill, motion::mix(t::wash(), t::control(), 0.22), press),
+            motion::mix(base_border, t::control(), press),
+            motion::mix(t::sub(), t::ink(), hover.max(press)),
         )
     };
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R,
         fill,
         egui::Stroke::new(1.0, border),
@@ -424,8 +448,8 @@ pub fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     );
     ui.painter().galley(
         egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            paint_rect.center().x - galley.size().x * 0.5,
+            paint_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
         color,
@@ -469,15 +493,25 @@ pub fn action_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
         egui::Sense::click(),
     );
     let hover = motion::hover_amount(ui, response.id.with("link_hover"), response.hovered());
-    if hover > 0.0 {
-        ui.painter()
-            .rect_filled(rect, motion::R, t::tint(t::wash(), 0.7 * hover));
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("link_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.4 * press, 0.25 * press));
+    if hover > 0.0 || press > 0.0 {
+        ui.painter().rect_filled(
+            paint_rect,
+            motion::R,
+            t::tint(t::wash(), (0.7 * hover).max(0.95 * press)),
+        );
     }
-    let color = motion::mix(t::sub(), t::ink(), hover);
+    let color = motion::mix(t::sub(), t::ink(), hover.max(press));
     ui.painter().galley(
         egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            paint_rect.center().x - galley.size().x * 0.5,
+            paint_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
         color,
@@ -547,15 +581,25 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         egui::Sense::click(),
     );
     let hover = motion::hover_amount(ui, response.id.with("ghost_hover"), response.hovered());
-    if hover > 0.0 {
-        ui.painter()
-            .rect_filled(rect, motion::R, t::tint(t::wash(), 0.8 * hover));
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("ghost_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
+    if hover > 0.0 || press > 0.0 {
+        ui.painter().rect_filled(
+            paint_rect,
+            motion::R,
+            t::tint(t::wash(), (0.8 * hover).max(1.0 * press)),
+        );
     }
-    let color = motion::mix(t::sub(), t::ink(), hover);
+    let color = motion::mix(t::sub(), t::ink(), hover.max(press));
     ui.painter().galley(
         egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            paint_rect.center().x - galley.size().x * 0.5,
+            paint_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
         color,
@@ -744,6 +788,45 @@ pub fn accent_outline(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
+/// 输入框柔和聚焦边框 + 1.5px 极淡雾蓝外边界（140ms 平滑过渡）。
+fn paint_input_chrome(ui: &egui::Ui, response: &egui::Response, radius: u8) {
+    let focus = motion::animate_eased(
+        ui.ctx(),
+        response.id.with("cairn_input_focus"),
+        response.has_focus(),
+        0.14,
+    );
+    let hover = motion::hover_amount(
+        ui,
+        response.id.with("cairn_input_hover"),
+        response.hovered(),
+    );
+    let base = motion::mix(t::hairline(), t::control(), hover);
+    let border = motion::mix(base, t::accent(), focus);
+    if hover > 0.005 || focus > 0.005 {
+        ui.painter().rect_stroke(
+            response.rect,
+            radius,
+            egui::Stroke::new(1.0 + 0.5 * focus, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if focus > 0.005 {
+        ui.painter().rect_stroke(
+            response.rect.expand(1.5),
+            radius.saturating_add(2),
+            egui::Stroke::new(1.5, t::tint(t::accent(), 0.16 * focus)),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// 供外部自定义输入框复用的聚焦框绘制（同时标记为自定义聚焦，避免叠画系统聚焦框）。
+pub fn paint_input_focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
+    motion::mark_custom_focus(ui.ctx(), response.id);
+    paint_input_chrome(ui, response, radius);
+}
+
 pub fn text_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
     let response = ui.add(
         egui::TextEdit::singleline(text)
@@ -757,15 +840,7 @@ pub fn text_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) 
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             ),
     );
-    motion::mark_custom_focus(ui.ctx(), response.id);
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect,
-            motion::R,
-            egui::Stroke::new(1.5, t::accent()),
-            egui::StrokeKind::Inside,
-        );
-    }
+    paint_input_focus_ring(ui, &response, motion::R);
     response
 }
 
@@ -908,25 +983,16 @@ pub fn search_field(
                     }),
             ),
     );
-    motion::mark_custom_focus(ui.ctx(), response.id);
+    paint_input_focus_ring(ui, &response, motion::R);
     let rect = response.rect;
     let focused = response.has_focus();
-    if focused {
-        ui.painter().rect_stroke(
-            rect,
-            motion::R,
-            egui::Stroke::new(1.5, t::accent()),
-            egui::StrokeKind::Inside,
-        );
-    } else if response.hovered() {
-        ui.painter().rect_stroke(
-            rect,
-            motion::R,
-            egui::Stroke::new(1.0, t::control()),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let color = if focused { t::accent() } else { t::dim() };
+    let focus_t = motion::animate_eased(
+        ui.ctx(),
+        response.id.with("cairn_input_focus"),
+        focused,
+        0.14,
+    );
+    let color = motion::mix(t::dim(), t::accent(), focus_t);
     let c = egui::pos2(rect.left() + 14.5, rect.center().y - 1.0);
     let painter = ui.painter();
     painter.circle_stroke(c, 4.5, egui::Stroke::new(1.3, color));
@@ -934,20 +1000,41 @@ pub fn search_field(
         [c + egui::vec2(3.3, 3.3), c + egui::vec2(6.5, 6.5)],
         egui::Stroke::new(1.5, color),
     );
-    if !text.is_empty() {
+    let clear_alpha = motion::animate_eased(
+        ui.ctx(),
+        response.id.with("cairn_search_clear"),
+        !text.is_empty(),
+        0.12,
+    );
+    if clear_alpha > 0.01 {
         let clear = egui::Rect::from_center_size(
             egui::pos2(rect.right() - 13.0, rect.center().y),
             egui::vec2(18.0, 18.0),
         );
-        if ui
-            .put(
-                clear,
-                egui::Button::new(egui::RichText::new("×").size(14.0).color(t::dim())).frame(false),
-            )
-            .on_hover_text("清除（Esc）")
-            .clicked()
-        {
-            text.clear();
+        if !text.is_empty() {
+            if ui
+                .put(
+                    clear,
+                    egui::Button::new(
+                        egui::RichText::new("×")
+                            .size(14.0)
+                            .color(t::tint(t::dim(), clear_alpha)),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("清除（Esc）")
+                .clicked()
+            {
+                text.clear();
+            }
+        } else {
+            ui.painter().text(
+                clear.center(),
+                egui::Align2::CENTER_CENTER,
+                "×",
+                egui::FontId::proportional(14.0),
+                t::tint(t::dim(), clear_alpha),
+            );
         }
     }
     response
@@ -1016,17 +1103,24 @@ pub fn small_accent(ui: &mut egui::Ui, text: &str) -> egui::Response {
         egui::Sense::click(),
     );
     let hover = motion::hover_amount(ui, response.id.with("sacc_hover"), response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("sacc_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R,
-        t::tint(t::accent(), 0.13 + 0.09 * hover),
-        egui::Stroke::new(1.0, t::tint(t::accent(), 0.6 + 0.25 * hover)),
+        t::tint(t::accent(), 0.13 + 0.09 * hover + 0.09 * press),
+        egui::Stroke::new(1.0, t::tint(t::accent(), 0.6 + 0.25 * hover.max(press))),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
         egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            paint_rect.center().x - galley.size().x * 0.5,
+            paint_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
         t::accent(),
@@ -1042,18 +1136,29 @@ pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         egui::Sense::click(),
     );
     let hover = motion::hover_amount(ui, response.id.with("tiny_hover"), response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("tiny_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
+    let base_fill = motion::mix(t::tint(t::bg(), 0.65), t::wash(), hover);
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R,
-        motion::mix(t::tint(t::bg(), 0.65), t::wash(), hover),
-        egui::Stroke::new(1.0, motion::mix(t::hairline(), t::control(), hover)),
+        motion::mix(base_fill, motion::mix(t::wash(), t::control(), 0.22), press),
+        egui::Stroke::new(
+            1.0,
+            motion::mix(t::hairline(), t::control(), hover.max(press)),
+        ),
         egui::StrokeKind::Inside,
     );
-    let color = motion::mix(t::sub(), t::ink(), hover);
+    let color = motion::mix(t::sub(), t::ink(), hover.max(press));
     ui.painter().galley(
         egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            paint_rect.center().x - galley.size().x * 0.5,
+            paint_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
         color,
@@ -1071,17 +1176,24 @@ pub fn danger_tiny(ui: &mut egui::Ui, text: &str) -> egui::Response {
         egui::Sense::click(),
     );
     let hover = motion::hover_amount(ui, response.id.with("dtiny_hover"), response.hovered());
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("dtiny_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.45 * press, 0.30 * press));
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R,
-        t::tint(t::danger(), 0.14 + 0.10 * hover),
-        egui::Stroke::new(1.0, t::tint(t::danger(), 0.65)),
+        t::tint(t::danger(), 0.14 + 0.10 * hover + 0.10 * press),
+        egui::Stroke::new(1.0, t::tint(t::danger(), 0.65 + 0.20 * press)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
         egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            paint_rect.center().x - galley.size().x * 0.5,
+            paint_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
         t::danger(),
@@ -1094,20 +1206,23 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str, width: f32, height: f32) -> 
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height.max(24.0)), egui::Sense::click());
     let hover = motion::hover_amount(ui, response.id.with("hover"), response.hovered());
-    let fill = if response.is_pointer_button_down_on() {
-        0.30
-    } else {
-        0.14 + 0.08 * hover
-    };
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let paint_rect = rect.shrink2(egui::vec2(0.5 * press, 0.35 * press));
+    let fill = 0.14 + 0.08 * hover + 0.12 * press;
     ui.painter().rect(
-        rect,
+        paint_rect,
         motion::R,
         t::tint(t::danger(), fill),
-        egui::Stroke::new(1.0, t::tint(t::danger(), 0.7)),
+        egui::Stroke::new(1.0, t::tint(t::danger(), 0.7 + 0.2 * press)),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
-        rect.center(),
+        paint_rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::proportional(14.0),
@@ -1137,6 +1252,7 @@ pub fn dialog<R>(
     let modal_id = egui::Id::unique(("dialog", id));
     let enter = transition::modal_enter(ctx, modal_id);
     let modal = egui::Modal::new(modal_id)
+        .area(egui::Modal::default_area(modal_id).fade_in(false))
         .backdrop_color(t::veil(enter))
         .frame(elevated_modal_frame())
         .show(ctx, |ui| {
@@ -1171,10 +1287,18 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
         ui.ctx(),
         response.id.with("cairn_toggle_spring"),
         if on { 1.0 } else { 0.0 },
-        420.0,
-        36.0,
+        460.0,
+        43.0,
     )
     .clamp(0.0, 1.0);
+    let press = motion::press_amount_clicked(
+        ui,
+        response.id.with("cairn_toggle_press"),
+        response.is_pointer_button_down_on(),
+        response.clicked(),
+    );
+    let travel = (1.0 - (2.0 * value - 1.0).abs()).clamp(0.0, 1.0);
+    let stretch = (press * 2.4).max(travel * 1.8);
     let track = motion::mix(t::wash(), t::accent(), value);
     let border = motion::mix(t::control(), t::accent(), value);
     ui.painter().rect(
@@ -1185,14 +1309,17 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
         egui::StrokeKind::Inside,
     );
     let thumb_color = motion::mix(t::sub(), t::on_accent(), value);
-    ui.painter().circle_filled(
-        egui::pos2(
-            egui::lerp((rect.left() + 9.5)..=(rect.right() - 9.5), value),
-            rect.center().y,
-        ),
-        6.2,
-        thumb_color,
+    let thumb_h = 12.4;
+    let thumb_w = thumb_h + stretch;
+    let half_w = thumb_w * 0.5;
+    let min_cx = rect.left() + 3.3 + half_w;
+    let max_cx = rect.right() - 3.3 - half_w;
+    let cx = egui::lerp(min_cx..=max_cx.max(min_cx), value);
+    let thumb = egui::Rect::from_center_size(
+        egui::pos2(cx, rect.center().y),
+        egui::vec2(thumb_w, thumb_h),
     );
+    ui.painter().rect_filled(thumb, thumb_h * 0.5, thumb_color);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1201,6 +1328,37 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
     } else {
         "已禁用 · 点击启用"
     })
+}
+
+/// 锚点浮层智能定位：自动横坐标视口钳制；下方空间不足 200px 且上方更宽裕时向上翻转；
+/// 返回 `(pivot, anchor_pos, safe_max_height)`。
+pub fn place_anchored_popover(
+    screen: egui::Rect,
+    anchor: egui::Rect,
+    width: f32,
+    preferred_height: f32,
+) -> (egui::Align2, egui::Pos2, f32) {
+    const MARGIN: f32 = 8.0;
+    const GAP: f32 = 4.0;
+    const FLIP_THRESHOLD: f32 = 200.0;
+    let min_x = screen.left() + MARGIN;
+    let max_x = (screen.right() - MARGIN - width.max(0.0)).max(min_x);
+    let x = anchor.left().clamp(min_x, max_x);
+    let space_below = (screen.bottom() - MARGIN - (anchor.bottom() + GAP)).max(0.0);
+    let space_above = ((anchor.top() - GAP) - (screen.top() + MARGIN)).max(0.0);
+    if space_below < FLIP_THRESHOLD && space_above > space_below {
+        (
+            egui::Align2::LEFT_BOTTOM,
+            egui::pos2(x, anchor.top() - GAP),
+            preferred_height.min(space_above).max(0.0),
+        )
+    } else {
+        (
+            egui::Align2::LEFT_TOP,
+            egui::pos2(x, anchor.bottom() + GAP),
+            preferred_height.min(space_below).max(0.0),
+        )
+    }
 }
 
 /// 设置里的一块：`bg` 底、细边、`R_CARD` 圆角，顶部 1px 轻棱线，占满这一栏的宽度。
@@ -1428,5 +1586,23 @@ mod tests {
         let dir = std::env::temp_dir();
         assert_eq!(existing(&dir.join("cairn-没有/再往下")), dir.as_path());
         assert_eq!(existing(&dir), dir.as_path());
+    }
+
+    #[test]
+    fn anchored_popover_clamps_x_and_flips_upward() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        // 右侧边缘钳制，下方宽裕 -> 向下展开。
+        let top_right = egui::Rect::from_min_size(egui::pos2(720.0, 60.0), egui::vec2(60.0, 28.0));
+        let (pivot, pos, max_h) = place_anchored_popover(screen, top_right, 260.0, 320.0);
+        assert_eq!(pivot, egui::Align2::LEFT_TOP);
+        assert_eq!(pos.x, 532.0);
+        assert_eq!(pos.y, 92.0);
+        assert_eq!(max_h, 320.0);
+        // 下方不足 200px 且上方更宽裕 -> 向上翻转。
+        let bottom = egui::Rect::from_min_size(egui::pos2(40.0, 480.0), egui::vec2(120.0, 32.0));
+        let (pivot, pos, max_h) = place_anchored_popover(screen, bottom, 200.0, 400.0);
+        assert_eq!(pivot, egui::Align2::LEFT_BOTTOM);
+        assert_eq!(pos, egui::pos2(40.0, 476.0));
+        assert_eq!(max_h, 400.0);
     }
 }

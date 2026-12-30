@@ -12,6 +12,7 @@ impl App {
             self.delete_confirm = None;
             return;
         }
+        // Core 内部强制获取排他目录锁并校验世界占用与游离 JVM，避免外层重复加锁自阻塞。
         let result = if permanent {
             versions::remove_permanently(&self.root, &row.id)
         } else {
@@ -49,40 +50,167 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         row: &Row,
+        compact: bool,
         open_dir: &mut Option<PathBuf>,
     ) {
-        if self.is_running(&row.id) {
-            if self.play.stop_confirm.as_deref() == Some(row.id.as_str()) {
-                if danger_button(ui, "确认结束", 92.0, 34.0)
-                    .on_hover_text("没存盘的进度会丢")
+        let row_sessions: Vec<(launch::SessionId, String)> = self
+            .sessions_for_row(&row.id)
+            .into_iter()
+            .map(|s| (s.id, s.player.name.clone()))
+            .collect();
+        let resolved_player = self.resolve_launch_account(&row.id, None);
+        let resolved_busy = !row_sessions.is_empty()
+            && self.is_account_running_on_row(&row.id, &resolved_player.account_key);
+        let block = self.launch_block(row);
+        let draw_primary = |app: &mut App, ui: &mut egui::Ui| {
+            if !row_sessions.is_empty() {
+                if resolved_busy {
+                    let btn = motion::primary_sized_glyph(
+                        ui,
+                        "多开",
+                        block.is_none(),
+                        76.0,
+                        34.0,
+                        13.0,
+                        motion::PrimaryGlyph::Play,
+                    );
+                    if btn {
+                        // 优先用未在本版本运行的账户启动；没有则回退到启动台浮层选号。
+                        let alt = app
+                            .accounts
+                            .list
+                            .iter()
+                            .find(|a| {
+                                !app.is_account_running_on_row(
+                                    &row.id,
+                                    &launch::AccountKey::from_account(a),
+                                )
+                            })
+                            .map(|a| a.id.clone());
+                        if let Some(alt_id) = alt {
+                            app.launch_row_with(row, Some(alt_id), None, false);
+                        } else {
+                            app.selected = Some(row.id.clone());
+                            app.page = Page::Home;
+                            app.home.multi_open = true;
+                        }
+                    }
+                } else {
+                    let response = ui.add_enabled_ui(block.is_none(), |ui| {
+                        motion::primary_sized_glyph(
+                            ui,
+                            "多开",
+                            block.is_none(),
+                            76.0,
+                            34.0,
+                            13.0,
+                            motion::PrimaryGlyph::Play,
+                        )
+                    });
+                    if let Some(reason) = &block {
+                        response.response.on_disabled_hover_text(reason);
+                    } else if response.inner {
+                        app.launch_row_with(row, resolved_player.account_id.clone(), None, false);
+                    }
+                }
+            } else {
+                let response = ui.add_enabled_ui(block.is_none(), |ui| {
+                    motion::primary_sized_glyph(
+                        ui,
+                        "启动",
+                        block.is_none(),
+                        92.0,
+                        34.0,
+                        13.0,
+                        motion::PrimaryGlyph::Play,
+                    )
+                });
+                if let Some(reason) = &block {
+                    response.response.on_disabled_hover_text(reason);
+                } else if response.inner {
+                    app.launch_row(row, None);
+                }
+            }
+        };
+        let draw_session_btns = |app: &mut App, ui: &mut egui::Ui| {
+            let Some(first_sid) = row_sessions.first().map(|(id, _)| *id) else {
+                return;
+            };
+            if app.play.stop_confirm == Some(first_sid) {
+                if compact {
+                    if danger_button(ui, "确认结束", 92.0, 34.0)
+                        .on_hover_text("没存盘的进度会丢")
+                        .clicked()
+                    {
+                        app.stop_game(first_sid);
+                    }
+                    ui.add_space(6.0);
+                    if motion::secondary_sized(ui, "取消", true, 64.0, 34.0, 12.0).clicked() {
+                        app.play.stop_confirm = None;
+                    }
+                } else {
+                    if motion::secondary_sized(ui, "取消", true, 64.0, 34.0, 12.0).clicked() {
+                        app.play.stop_confirm = None;
+                    }
+                    ui.add_space(6.0);
+                    if danger_button(ui, "确认结束", 92.0, 34.0)
+                        .on_hover_text("没存盘的进度会丢")
+                        .clicked()
+                    {
+                        app.stop_game(first_sid);
+                    }
+                }
+            } else if compact {
+                if motion::secondary_sized(ui, "日志", true, 58.0, 34.0, 12.5)
+                    .on_hover_text("查看游戏输出")
                     .clicked()
                 {
-                    self.stop_game(&row.id);
+                    app.open_game_log(first_sid);
                 }
-            } else if motion::secondary_sized(ui, "结束游戏", true, 92.0, 34.0, 13.0)
-                .on_hover_text("游戏卡住时用")
-                .clicked()
-            {
-                self.play.stop_confirm = Some(row.id.clone());
+                ui.add_space(6.0);
+                if motion::secondary_sized(ui, "结束", true, 58.0, 34.0, 12.5)
+                    .on_hover_text(if row_sessions.len() > 1 {
+                        "结束首个运行中实例"
+                    } else {
+                        "游戏卡住时用"
+                    })
+                    .clicked()
+                {
+                    app.play.stop_confirm = Some(first_sid);
+                }
+            } else {
+                if motion::secondary_sized(ui, "结束", true, 58.0, 34.0, 12.5)
+                    .on_hover_text(if row_sessions.len() > 1 {
+                        "结束首个运行中实例"
+                    } else {
+                        "游戏卡住时用"
+                    })
+                    .clicked()
+                {
+                    app.play.stop_confirm = Some(first_sid);
+                }
+                ui.add_space(6.0);
+                if motion::secondary_sized(ui, "日志", true, 58.0, 34.0, 12.5)
+                    .on_hover_text("查看游戏输出")
+                    .clicked()
+                {
+                    app.open_game_log(first_sid);
+                }
+            }
+        };
+        if compact {
+            // 紧凑模式从左到右：主按钮最左，紧接日志/结束与次要操作。
+            draw_primary(self, ui);
+            if !row_sessions.is_empty() {
+                ui.add_space(6.0);
+                draw_session_btns(self, ui);
             }
         } else {
-            let block = self.launch_block(row);
-            let response = ui.add_enabled_ui(block.is_none(), |ui| {
-                motion::primary_sized_glyph(
-                    ui,
-                    "启动",
-                    block.is_none(),
-                    92.0,
-                    34.0,
-                    13.0,
-                    motion::PrimaryGlyph::Play,
-                )
-            });
-            if let Some(reason) = &block {
-                response.response.on_disabled_hover_text(reason);
-            } else if response.inner {
-                self.launch_row(row, None);
+            draw_session_btns(self, ui);
+            if !row_sessions.is_empty() {
+                ui.add_space(6.0);
             }
+            draw_primary(self, ui);
         }
         ui.add_space(6.0);
         if motion::secondary_sized(ui, "启动参数", true, 78.0, 34.0, 12.0)
@@ -241,22 +369,22 @@ impl App {
                         let mut active_ver_key = 0u64;
                         for &row in &shown {
                             let active = selected.as_ref().is_some_and(|item| item.id == row.id);
+                            let row_sessions = self.sessions_for_row(&row.id);
                             let note =
-                                match self.session(&row.id) {
-                                    Some(session) => Some((session.status(), true)),
-                                    None => {
-                                        self.play.stats.get(&row.id).filter(|s| s.last > 0).map(
-                                            |s| {
-                                                (
-                                                    format!(
-                                                        "{}玩过",
-                                                        human_age(s.last).replace(" ", "")
-                                                    ),
-                                                    false,
-                                                )
-                                            },
-                                        )
-                                    }
+                                match row_sessions.as_slice() {
+                                    [] => self.play.stats.get(&row.id).filter(|s| s.last > 0).map(
+                                        |s| {
+                                            (
+                                                format!(
+                                                    "{}玩过",
+                                                    human_age(s.last).replace(" ", "")
+                                                ),
+                                                false,
+                                            )
+                                        },
+                                    ),
+                                    [only] => Some((only.status(), true)),
+                                    many => Some((format!("{} 个运行中", many.len()), true)),
                                 };
                             let response = version_row(ui, row, active, note);
                             if active {
@@ -381,32 +509,19 @@ impl App {
                                 .family(bold_family()),
                         );
                         ui.add_space(16.0);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("安装新版本")
-                                        .size(13.0)
-                                        .family(bold_family())
-                                        .color(t::ink()),
-                                )
-                                .fill(t::accent())
-                                .corner_radius(motion::R)
-                                .min_size(egui::vec2(150.0, 38.0)),
-                            )
-                            .clicked()
-                        {
+                        if motion::primary_sized(ui, "安装新版本", true, 150.0, 38.0, 13.0) {
                             go_install = true;
                         }
                     });
                     return;
                 };
 
-                let compact = ui.available_width() < 900.0;
+                let compact = ui.available_width() < 960.0;
                 ui.horizontal(|ui| {
                     let title_w = if compact {
                         ui.available_width()
                     } else {
-                        (ui.available_width() - 300.0).max(240.0)
+                        (ui.available_width() - 600.0).max(240.0)
                     };
                     ui.allocate_ui_with_layout(
                         egui::vec2(title_w, 64.0),
@@ -473,14 +588,14 @@ impl App {
                     );
                     if !compact {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.version_actions(ui, &row, &mut open_dir);
+                            self.version_actions(ui, &row, false, &mut open_dir);
                         });
                     }
                 });
                 if compact {
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        self.version_actions(ui, &row, &mut open_dir);
+                    ui.horizontal_wrapped(|ui| {
+                        self.version_actions(ui, &row, true, &mut open_dir);
                     });
                 }
 
@@ -814,6 +929,7 @@ impl App {
                             .desired_width(220.0)
                             .frame(field_frame()),
                     );
+                    paint_input_focus_ring(ui, &response, motion::R);
                     if !response.has_focus() && !response.lost_focus() {
                         response.request_focus();
                     }
@@ -837,7 +953,9 @@ impl App {
                 self.error = Some(reason.into());
                 return;
             }
-            match versions::rename(&self.root, &row.id, &text) {
+            // Core 内部强制获取排他目录锁，避免外层重复加锁自阻塞。
+            let res = versions::rename(&self.root, &row.id, &text);
+            match res {
                 Ok(name) => {
                     self.renaming = None;
                     self.error = None;

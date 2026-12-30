@@ -123,12 +123,8 @@ impl App {
         archive: PathBuf,
         old: Option<PathBuf>,
     ) {
-        if self.busy.is_some() {
-            self.error = Some(self.busy_reason().into());
-            return;
-        }
-        if self.is_running(&id) {
-            self.error = Some("游戏正在用这个版本，退出游戏后再升级".into());
+        if let Some(reason) = self.write_block(Some(&id)) {
+            self.error = Some(reason.into());
             return;
         }
         self.error = None;
@@ -136,6 +132,7 @@ impl App {
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Install);
+        self.busy_row = Some(id.clone());
         self.activity = Some(
             Activity::new(id.clone(), "准备升级整合包")
                 .expect(crate::activity::plan::MODPACK)
@@ -161,6 +158,7 @@ impl App {
 
     pub(crate) fn finish_pack_prepare(&mut self, result: Result<Box<Plan>, String>) {
         self.busy = None;
+        self.busy_row = None;
         self.cancel_requested = false;
         self.activity = None;
         self.rx = None;
@@ -198,8 +196,8 @@ impl App {
         let Some(plan) = self.pack_upgrade.plan.take() else {
             return;
         };
-        if self.busy.is_some() || self.is_running(&plan.id) {
-            self.error = Some("游戏正在用这个版本，退出游戏后再升级".into());
+        if let Some(reason) = self.write_block(Some(&plan.id)) {
+            self.error = Some(reason.into());
             plan.discard();
             return;
         }
@@ -208,12 +206,14 @@ impl App {
             .beside
             .then(|| self.pack_upgrade.beside_name.trim().to_string())
             .filter(|n| !n.is_empty());
+        // 底层排他锁统一由 `upgrade::apply` / `upgrade::apply_beside` 在 core 内部强制持有，避免重复外层锁自阻塞。
         let options = upgrade::Options {
             snapshot_worlds: self.pack_upgrade.snapshot,
         };
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Install);
+        self.busy_row = Some(plan.id.clone());
         self.activity = Some(
             Activity::new(plan.id.clone(), "升级整合包")
                 .expect(crate::activity::plan::PACK_UPGRADE)
@@ -249,6 +249,7 @@ impl App {
 
     pub(crate) fn finish_pack_apply(&mut self, from: String, result: Result<Report, String>) {
         self.busy = None;
+        self.busy_row = None;
         self.cancel_requested = false;
         self.activity = None;
         self.rx = None;

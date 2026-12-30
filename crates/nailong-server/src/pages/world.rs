@@ -19,6 +19,7 @@ pub struct WorldState {
     loading: bool,
     loaded: bool,
     pub stale: bool,
+    epoch: u64,
 }
 
 impl WorldState {
@@ -61,8 +62,11 @@ impl App {
             return;
         }
         self.world.loading = true;
+        self.world.epoch = self.world.epoch.wrapping_add(1);
+        let epoch = self.world.epoch;
         let data = self.data.clone();
         let id = server.id.clone();
+        let sel_gen = self.selection_gen;
         self.run(
             move || {
                 let packs: Vec<String> = std::fs::read_dir(server.world_dir().join("datapacks"))
@@ -79,10 +83,13 @@ impl App {
                 )
             },
             move |app, (list, worlds, packs, repo)| {
-                app.world.loading = false;
-                if app.selected.as_ref() != Some(&id) {
+                if app.selection_gen != sel_gen
+                    || app.selected.as_ref() != Some(&id)
+                    || app.world.epoch != epoch
+                {
                     return;
                 }
+                app.world.loading = false;
                 match list {
                     Ok(mut list) => {
                         list.sort_by_key(|s| std::cmp::Reverse(s.created_at));
@@ -109,13 +116,17 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         let data = self.data.clone();
         self.start(
             "回档",
             move |_| world::perform(&data, &server, &operation),
-            |app, result| {
+            move |app, result| {
                 report(app, result);
-                app.load_world();
+                if app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id) {
+                    app.load_world();
+                }
             },
         );
     }
@@ -130,13 +141,17 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         let data = self.data.clone();
         self.start(
             "快照",
             move |_| world::backup(&data, &server, None),
-            |app, result| {
+            move |app, result| {
                 report(app, result.map(|_| "已快照".to_string()));
-                app.load_world();
+                if app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id) {
+                    app.load_world();
+                }
             },
         );
     }
@@ -145,6 +160,8 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         let data = self.data.clone();
         let (id, world) = (snapshot.id.clone(), snapshot.world.clone());
         self.ask(
@@ -154,11 +171,14 @@ impl App {
             move |app| {
                 app.run(
                     move || snapshots::delete(&data.state(&server.id), &world, &id),
-                    |app, result| {
+                    move |app, result| {
                         if let Err(e) = result {
                             app.error = Some(e.to_string());
                         }
-                        app.load_world();
+                        if app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id)
+                        {
+                            app.load_world();
+                        }
                     },
                 );
             },
@@ -187,6 +207,8 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -201,16 +223,22 @@ impl App {
                 app.start(
                     "导入世界",
                     move |_| world::import(&server, &path),
-                    move |app, result| match result {
-                        Ok(name) => {
-                            if switch {
-                                app.use_world(&name);
-                            } else {
-                                app.notice(format!("已导入到 {name}"));
+                    move |app, result| {
+                        let same = app.selection_gen == sel_gen
+                            && app.selected.as_ref() == Some(&server_id);
+                        match result {
+                            Ok(name) => {
+                                if same && switch {
+                                    app.use_world(&name);
+                                } else {
+                                    app.notice(format!("已导入到 {name}"));
+                                }
+                                if same {
+                                    app.load_world();
+                                }
                             }
-                            app.load_world();
+                            Err(e) => report(app, Err(e)),
                         }
-                        Err(e) => report(app, Err(e)),
                     },
                 );
             },
@@ -240,19 +268,27 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         self.start(
             "装数据包",
             move |_| world::add_datapack(&server, &path),
-            |app, result| match result {
-                Ok(name) => {
-                    if app.current_status().state == State::Running {
-                        app.notice(format!("已装 {name}，在控制台 reload 生效"));
-                    } else {
-                        app.notice(format!("已装 {name}"));
+            move |app, result| {
+                let same =
+                    app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id);
+                match result {
+                    Ok(name) => {
+                        if same && app.current_status().state == State::Running {
+                            app.notice(format!("已装 {name}，在控制台 reload 生效"));
+                        } else {
+                            app.notice(format!("已装 {name}"));
+                        }
+                        if same {
+                            app.load_world();
+                        }
                     }
-                    app.load_world();
+                    Err(e) => report(app, Err(e)),
                 }
-                Err(e) => report(app, Err(e)),
             },
         );
     }

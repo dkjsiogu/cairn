@@ -80,6 +80,15 @@ impl App {
 
     /// 内容只有一页：发现和已安装是同一页的两种模式。
     pub(crate) fn open_content(&mut self, installed: bool) {
+        self.open_content_inner(installed, true);
+    }
+
+    /// 打开内容页但不自动触发推荐浏览请求（供直接搜索缺失前置等场景，避免被覆盖或泄漏加载态）。
+    pub(crate) fn open_content_no_browse(&mut self, installed: bool) {
+        self.open_content_inner(installed, false);
+    }
+
+    fn open_content_inner(&mut self, installed: bool, auto_browse: bool) {
         if self.page_locked() {
             return;
         }
@@ -96,7 +105,11 @@ impl App {
             .as_ref()
             .is_some_and(|current| current.id == row.id);
         if !was_content || !same_target {
-            self.enter_mods(Some(row));
+            if auto_browse {
+                self.enter_mods(Some(row));
+            } else {
+                self.enter_mods_no_browse(Some(row));
+            }
         }
         self.clear_mods_selection();
         self.content.show_installed = installed;
@@ -112,7 +125,7 @@ impl App {
             self.content.searching = false;
             self.content.shelf = None;
             self.content.query.clear();
-            if self.content.browse.is_empty() && !self.content.browse_loading {
+            if auto_browse && self.content.browse.is_empty() && !self.content.browse_loading {
                 self.start_browse();
             }
         }
@@ -146,7 +159,11 @@ impl App {
         let mut settings_clicked = false;
         let mut open_progress = false;
         let mut open_palette = false;
-        let mut open_game: Option<String> = None;
+        let mut open_game: Option<launch::SessionId> = None;
+        let mut stop_game_id: Option<launch::SessionId> = None;
+        let mut running_anchor: Option<egui::Rect> = None;
+        let mut toggle_running_pop = false;
+        let mut clear_running_pop = false;
 
         egui::Panel::left("shell_nav")
             .resizable(false)
@@ -215,25 +232,29 @@ impl App {
                 }
 
                 // 底部用显式留白定位：嵌套 bottom_up 在侧边栏里会缩成内容高度。
-                let games: Vec<(String, String)> = self
+                let games: Vec<(launch::SessionId, String, SessionPlayer, String)> = self
                     .play
                     .sessions
                     .iter()
                     .map(|session| {
-                        let status = match &session.target {
-                            Some(target) => format!("{} · {target}", session.status()),
-                            None => session.status(),
-                        };
-                        (session.row_id.clone(), status)
+                        (
+                            session.id,
+                            session.row_id.clone(),
+                            session.player.clone(),
+                            session.short_status(),
+                        )
                     })
                     .collect();
-                // 下载、安装在后台进行：底部一张进度卡，点它回到进度页。
+                let game_faces: Vec<Option<(egui::TextureHandle, f64)>> = games
+                    .iter()
+                    .map(|(_, _, p, _)| self.face(ui.ctx(), p.skin.as_deref()))
+                    .collect();
                 let task_card = self
                     .busy
                     .filter(|task| task.shows_progress() && *task != Task::Bench)
                     .filter(|_| !self.progress_open);
                 let locked = login_busy || matches!(self.busy, Some(Task::Bench));
-                let footer =
+                let base_footer =
                     14.0 + if update_badge.is_some() && !locked {
                         38.0
                     } else {
@@ -246,12 +267,19 @@ impl App {
                         } else {
                             0.0
                         }
-                    } + if locked {
-                        0.0
-                    } else {
-                        games.len() as f32 * 39.0 + if games.is_empty() { 0.0 } else { 6.0 }
                     };
-                ui.add_space((ui.available_height() - footer).max(10.0));
+                let avail_for_games = (ui.available_height() - base_footer - 22.0).max(0.0);
+                let max_rows = (avail_for_games / 39.0).floor().clamp(1.0, 3.0) as usize;
+                let collapse_games =
+                    !games.is_empty() && (games.len() > max_rows || (!wide && games.len() > 1));
+                let games_h = if locked || games.is_empty() {
+                    0.0
+                } else if collapse_games {
+                    39.0 + 6.0
+                } else {
+                    games.len() as f32 * 39.0 + 6.0
+                };
+                ui.add_space((ui.available_height() - (base_footer + games_h)).max(10.0));
                 let div_y = ui.cursor().top();
                 ui.painter().line_segment(
                     [
@@ -261,16 +289,45 @@ impl App {
                     egui::Stroke::new(1.0, t::hairline()),
                 );
                 ui.add_space(10.0);
-                if !locked {
-                    // 正在运行的游戏：一个一行，点它看这一局的输出。
-                    for (row_id, status) in &games {
-                        if game_row(ui, row_id, status, wide).clicked() {
-                            open_game = Some(row_id.clone());
+                if !locked && !games.is_empty() {
+                    if collapse_games {
+                        let resp = running_summary_row(ui, games.len(), wide);
+                        running_anchor = Some(resp.rect);
+                        if resp.clicked() {
+                            toggle_running_pop = true;
+                        }
+                    } else {
+                        clear_running_pop = true;
+                        for ((sid, row_id, player, status), gface) in games.iter().zip(&game_faces)
+                        {
+                            ui.push_id(*sid, |ui| {
+                                let resp =
+                                    game_row(ui, row_id, player, gface.as_ref(), status, wide);
+                                if resp.clicked() {
+                                    open_game = Some(*sid);
+                                }
+                                resp.context_menu(|ui| {
+                                    ui.set_min_width(140.0);
+                                    if ui.button("查看输出").clicked() {
+                                        open_game = Some(*sid);
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(
+                                            egui::RichText::new("结束此实例").color(t::danger()),
+                                        )
+                                        .clicked()
+                                    {
+                                        stop_game_id = Some(*sid);
+                                        ui.close();
+                                    }
+                                });
+                            });
                         }
                     }
-                    if !games.is_empty() {
-                        ui.add_space(6.0);
-                    }
+                    ui.add_space(6.0);
+                } else if games.is_empty() {
+                    clear_running_pop = true;
                 }
                 if locked {
                     ui.horizontal(|ui| {
@@ -355,8 +412,33 @@ impl App {
         if open_progress {
             self.progress_open = true;
         }
-        if let Some(row_id) = open_game {
-            self.open_game_log(&row_id);
+        if clear_running_pop {
+            self.sidebar_running_open = false;
+        }
+        if toggle_running_pop {
+            self.sidebar_running_open = !self.sidebar_running_open;
+        }
+        if self.sidebar_running_open
+            && let Some(anchor) = running_anchor
+            && !self.play.sessions.is_empty()
+        {
+            let (log_pick, stop_pick, close_pop) = self.sidebar_running_popover(ui.ctx(), anchor);
+            if log_pick.is_some() {
+                open_game = log_pick;
+            }
+            if stop_pick.is_some() {
+                self.sidebar_running_open = false;
+                stop_game_id = stop_pick;
+            }
+            if close_pop {
+                self.sidebar_running_open = false;
+            }
+        }
+        if let Some(sid) = open_game {
+            self.open_game_log(sid);
+        }
+        if let Some(sid) = stop_game_id {
+            self.play.stop_modal = Some(sid);
         }
         if account_rect.is_some() {
             self.login.anchor = account_rect;
@@ -435,36 +517,240 @@ fn sidebar_search(ui: &mut egui::Ui, wide: bool, enabled: bool) -> egui::Respons
     response.on_hover_text("快速搜索版本、世界、页面与操作（Ctrl+K）")
 }
 
-/// 侧栏里一个正在运行的游戏：实时圆点、版本名和状态。点它看这一局的输出。
-fn game_row(ui: &mut egui::Ui, name: &str, status: &str, wide: bool) -> egui::Response {
-    let (rect, response, color) = nav_row(ui, 36.0, false, true);
+impl App {
+    fn sidebar_running_popover(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: egui::Rect,
+    ) -> (Option<launch::SessionId>, Option<launch::SessionId>, bool) {
+        let items: Vec<(launch::SessionId, String, SessionPlayer, String)> = self
+            .play
+            .sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    s.row_id.clone(),
+                    s.player.clone(),
+                    s.status_with_target(),
+                )
+            })
+            .collect();
+        let faces: Vec<Option<(egui::TextureHandle, f64)>> = items
+            .iter()
+            .map(|(_, _, p, _)| self.face(ctx, p.skin.as_deref()))
+            .collect();
+        let pop_w = 276.0;
+        let screen = ctx.content_rect();
+        let pos = egui::pos2(
+            (anchor.right() + 8.0).min(screen.right() - pop_w - 8.0),
+            anchor.bottom().min(screen.bottom() - 8.0),
+        );
+        let pop_id = egui::Id::unique("cairn_sidebar_running_center");
+        let enter = transition::modal_enter(ctx, pop_id);
+        let mut open_log = None;
+        let mut stop_id = None;
+        let mut close = false;
+        let area = egui::Area::new(pop_id)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(t::surface())
+                    .stroke(egui::Stroke::new(1.0, t::hairline()))
+                    .corner_radius(motion::R_MODAL)
+                    .shadow(t::modal_shadow())
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 20.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            egui::RichText::new(format!("{} 个游戏运行中", items.len()))
+                                .size(12.5)
+                                .family(bold_family())
+                                .color(t::sub()),
+                        );
+                        ui.add_space(2.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_run_list")
+                            .max_height((screen.height() - 120.0).clamp(160.0, 360.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for ((sid, row_id, player, status), face) in
+                                    items.iter().zip(&faces)
+                                {
+                                    let confirming = self.play.stop_confirm == Some(*sid);
+                                    ui.horizontal(|ui| {
+                                        let avatar_rect = ui
+                                            .allocate_exact_size(
+                                                egui::vec2(20.0, 20.0),
+                                                egui::Sense::hover(),
+                                            )
+                                            .0;
+                                        draw_avatar_faded(
+                                            ctx,
+                                            ui.painter(),
+                                            avatar_rect,
+                                            &player.name,
+                                            face.as_ref().map(|(t, _)| t),
+                                            face.as_ref().map(|(_, at)| *at),
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            let title = format!("{} · {row_id}", player.name);
+                                            let font = egui::FontId::proportional(12.5);
+                                            ui.label(
+                                                egui::RichText::new(elide_middle(
+                                                    ui, &title, &font, 130.0,
+                                                ))
+                                                .font(font)
+                                                .color(t::ink()),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(short_text(status, 22))
+                                                    .size(11.0)
+                                                    .color(t::dim()),
+                                            );
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(24.0);
+                                        if confirming {
+                                            if danger_tiny(ui, "确认结束").clicked() {
+                                                stop_id = Some(*sid);
+                                            }
+                                            if tiny_button(ui, "取消").clicked() {
+                                                self.play.stop_confirm = None;
+                                            }
+                                        } else {
+                                            if tiny_button(ui, "日志").clicked() {
+                                                open_log = Some(*sid);
+                                                close = true;
+                                            }
+                                            if tiny_button(ui, "结束").clicked() {
+                                                self.play.stop_confirm = Some(*sid);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            });
+                    })
+                    .response;
+                motion::rim_top(ui.painter(), frame.rect, motion::R_MODAL);
+            });
+        transition::finish_modal(ctx, pop_id, area.response.layer_id, enter, 0.0, false);
+        let in_anchor = ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| anchor.contains(p));
+        if (area.response.clicked_elsewhere() && !in_anchor) || escape_pressed(ctx) {
+            close = true;
+        }
+        (open_log, stop_id, close)
+    }
+}
+
+/// 侧栏里一个正在运行的游戏：18×18 头像 + 6px 绿点（rail 描边切割）。
+fn game_row(
+    ui: &mut egui::Ui,
+    row_id: &str,
+    player: &SessionPlayer,
+    face: Option<&(egui::TextureHandle, f64)>,
+    status: &str,
+    wide: bool,
+) -> egui::Response {
+    let (rect, response, color) = nav_row(ui, 38.0, false, true);
     let center = if wide {
         egui::pos2(rect.left() + 21.0, rect.center().y)
     } else {
         rect.center()
     };
-    ui.painter()
-        .circle_filled(center, 6.5, t::tint(t::ok(), 0.20));
-    ui.painter().circle_filled(center, 3.5, t::ok());
+    let avatar = egui::Rect::from_center_size(center, egui::vec2(18.0, 18.0));
+    draw_avatar_faded(
+        ui.ctx(),
+        ui.painter(),
+        avatar,
+        &player.name,
+        face.map(|(t, _)| t),
+        face.map(|(_, at)| *at),
+    );
+    ui.painter().circle(
+        avatar.right_bottom() - egui::vec2(1.0, 1.0),
+        3.0,
+        t::ok(),
+        egui::Stroke::new(1.5, t::rail()),
+    );
     if wide {
-        let font = egui::FontId::proportional(13.0);
-        let width = rect.right() - 12.0 - (rect.left() + 40.0);
+        let font = egui::FontId::proportional(12.5);
+        let sub_font = egui::FontId::proportional(11.0);
+        let width = (rect.right() - 10.0 - (rect.left() + 38.0)).max(40.0);
+        let sub = format!("{} · {status}", player.name);
         ui.painter().text(
-            egui::pos2(rect.left() + 40.0, rect.center().y - 8.0),
+            egui::pos2(rect.left() + 38.0, rect.center().y - 8.0),
             egui::Align2::LEFT_CENTER,
-            elide_middle(ui, name, &font, width),
+            elide_middle(ui, row_id, &font, width),
             font,
             color,
         );
         ui.painter().text(
-            egui::pos2(rect.left() + 40.0, rect.center().y + 8.0),
+            egui::pos2(rect.left() + 38.0, rect.center().y + 8.0),
             egui::Align2::LEFT_CENTER,
-            status,
-            egui::FontId::proportional(11.5),
+            elide_middle(ui, &sub, &sub_font, width),
+            sub_font,
             t::dim(),
         );
     }
-    response.on_hover_text(format!("{name} · {status}\n点开看游戏输出"))
+    response.on_hover_text(format!(
+        "{} · {row_id}\n{status}\n左键看日志，右键可结束",
+        player.name
+    ))
+}
+
+/// 侧栏运行区空间不足时折叠为紧凑汇总行。
+fn running_summary_row(ui: &mut egui::Ui, count: usize, wide: bool) -> egui::Response {
+    let (rect, response, color) = nav_row(ui, 36.0, false, true);
+    if wide {
+        ui.painter().circle_filled(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            3.5,
+            t::ok(),
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 30.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("{count} 个游戏运行中"),
+            egui::FontId::proportional(13.0),
+            color,
+        );
+        ui.painter().text(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "▾",
+            egui::FontId::proportional(12.0),
+            t::dim(),
+        );
+    } else {
+        ui.painter().circle_filled(
+            egui::pos2(rect.center().x - 5.0, rect.center().y),
+            3.5,
+            t::ok(),
+        );
+        let badge = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x + 8.0, rect.center().y),
+            egui::vec2(17.0, 17.0),
+        );
+        ui.painter().rect_filled(badge, 8, t::tint(t::ok(), 0.16));
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            count.to_string(),
+            egui::FontId::proportional(11.0),
+            t::ok(),
+        );
+    }
+    response.on_hover_text(format!("{count} 个游戏运行中，点开管理所有实例"))
 }
 
 /// 侧边栏的一级入口：宽窗口带文字，窄窗口只有图标。
@@ -569,7 +855,7 @@ pub(crate) fn nav_glyph(painter: &egui::Painter, c: egui::Pos2, nav: Nav, color:
 pub(crate) fn sidebar_account(
     ui: &mut egui::Ui,
     account: Option<&nailong_core::accounts::Account>,
-    face: Option<&egui::TextureHandle>,
+    face: Option<&(egui::TextureHandle, f64)>,
     wide: bool,
 ) -> egui::Response {
     let (rect, response, color) = nav_row(ui, 36.0, false, true);
@@ -580,7 +866,14 @@ pub(crate) fn sidebar_account(
         rect.center()
     };
     let icon = egui::Rect::from_center_size(center, egui::vec2(22.0, 22.0));
-    draw_avatar(ui.painter(), icon, name, face);
+    draw_avatar_faded(
+        ui.ctx(),
+        ui.painter(),
+        icon,
+        name,
+        face.map(|(t, _)| t),
+        face.map(|(_, at)| *at),
+    );
     if account.is_some_and(|a| a.stale) {
         ui.painter().circle(
             icon.right_top(),

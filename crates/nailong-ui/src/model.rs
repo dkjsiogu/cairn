@@ -355,6 +355,8 @@ pub(crate) struct HomeCache {
     pub(crate) mods: usize,
     pub(crate) packs: usize,
     pub(crate) latest_world: Option<saves::World>,
+    /// `servers.dat` 保存的常用服务器，无本地单人世界时显示在首张摘要卡。
+    pub(crate) servers: Vec<nailong_core::shots::SavedServer>,
     /// 每个 Mod 的文件名和是否启用，状态圆环一个点对应一个。
     pub(crate) mod_entries: Vec<(String, String, bool)>,
     pub(crate) snapshots: usize,

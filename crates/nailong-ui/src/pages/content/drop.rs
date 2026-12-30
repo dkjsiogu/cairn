@@ -107,7 +107,9 @@ impl App {
             let Some(row) = self.world_target() else {
                 return ("先装一个版本：世界要放进某个版本里".into(), false);
             };
-            if self.is_running(&row.id) {
+            if self.is_running(&row.id)
+                || launch::has_active_row_lease_for(&self.root, &row.profile, &row.game_dir)
+            {
                 return ("游戏正在使用这个版本，退出游戏后再导入".into(), false);
             }
             if self.worlds.busy {
@@ -249,11 +251,31 @@ impl App {
             });
             return;
         }
+        let lease = match launch::acquire_row_write_leases(&self.root, &row.profile, &game_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.finish_content(ContentDone {
+                    on_content,
+                    problems: vec!["游戏正在使用这个版本，退出游戏后再导入".into()],
+                    ..Default::default()
+                });
+                return;
+            }
+            Err(e) => {
+                self.finish_content(ContentDone {
+                    on_content,
+                    problems: vec![format!("无法锁定版本目录：{e}")],
+                    ..Default::default()
+                });
+                return;
+            }
+        };
         let loader = loader_state_files(&self.root, &row, &game_dir);
         let count = fresh.len();
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Files);
+        self.busy_row = Some(row.id.clone());
         self.activity = Some(Activity::new(format!("导入 {count} 个文件"), "创建恢复点"));
         let working = format!("正在导入 {count} 个文件…");
         if on_content {
@@ -266,6 +288,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         cancel::spawn(token, move || {
+            let _lease = lease;
             let mut done = ContentDone {
                 on_content,
                 skipped,
@@ -308,14 +331,26 @@ impl App {
             self.error = Some("先装一个版本：世界要放进某个版本里".into());
             return;
         };
-        if self.is_running(&row.id) {
-            self.error = Some("游戏正在使用这个版本，退出游戏后再导入".into());
+        if let Some(reason) = self.write_block(Some(&row.id)) {
+            self.error = Some(reason.into());
             return;
         }
         if self.worlds.busy {
             self.error = Some("正在处理存档，完成后再试".into());
             return;
         }
+        let lease = match launch::acquire_row_write_leases(&self.root, &row.profile, &row.game_dir)
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.error = Some("游戏正在使用这个版本，退出游戏后再导入".into());
+                return;
+            }
+            Err(e) => {
+                self.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         self.worlds.busy = true;
         self.worlds.auto_backup_running = false;
         self.notice = Some(format!("正在导入 {} 个世界…", sources.len()));
@@ -326,6 +361,7 @@ impl App {
         self.worlds.rx = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            let _lease = lease;
             let mut names = Vec::new();
             let mut problems = Vec::new();
             for source in &sources {
@@ -422,35 +458,46 @@ impl App {
                 .collect()
         });
         let dragging = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        if !dragging || self.page == Page::Install {
-            self.content.drop_preview = None;
-            return;
+        let active = dragging && self.page != Page::Install;
+        let alpha = motion::animate_eased(
+            ui.ctx(),
+            egui::Id::unique("cairn_client_drop_overlay"),
+            active,
+            0.14,
+        );
+        if active {
+            let stale = self
+                .content
+                .drop_preview
+                .as_ref()
+                .is_none_or(|(paths, _, _)| *paths != hovered);
+            if stale {
+                let (text, ok) = if hovered.is_empty() {
+                    ("松开导入".to_string(), true)
+                } else {
+                    self.describe_drop(&self.plan_drop(&hovered))
+                };
+                self.content.drop_preview = Some((hovered, text, ok));
+            }
         }
-        let stale = self
-            .content
-            .drop_preview
-            .as_ref()
-            .is_none_or(|(paths, _, _)| *paths != hovered);
-        if stale {
-            let (text, ok) = if hovered.is_empty() {
-                ("松开导入".to_string(), true)
-            } else {
-                self.describe_drop(&self.plan_drop(&hovered))
-            };
-            self.content.drop_preview = Some((hovered, text, ok));
+        if alpha <= 0.01 {
+            if !active {
+                self.content.drop_preview = None;
+            }
+            return;
         }
         let Some((_, text, ok)) = &self.content.drop_preview else {
             return;
         };
         let rect = ui.max_rect();
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, t::tint(t::bg(), 0.88));
+        painter.rect_filled(rect, 0.0, t::tint(t::bg(), 0.88 * alpha));
         let zone = rect.shrink(24.0);
         let color = if *ok { t::accent() } else { t::warn() };
         painter.rect_stroke(
             zone,
             motion::R,
-            egui::Stroke::new(1.5, t::tint(color, 0.7)),
+            egui::Stroke::new(1.5, t::tint(color, 0.7 * alpha)),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -462,14 +509,14 @@ impl App {
                 "这里不能导入"
             },
             egui::FontId::new(22.0, display_family()),
-            t::ink(),
+            t::tint(t::ink(), alpha),
         );
         painter.text(
             zone.center() + egui::vec2(0.0, 18.0),
             egui::Align2::CENTER_CENTER,
             text,
             egui::FontId::proportional(14.0),
-            color,
+            t::tint(color, alpha),
         );
     }
 }

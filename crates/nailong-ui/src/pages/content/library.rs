@@ -70,6 +70,21 @@ impl App {
         let Some(row) = self.content.row.clone() else {
             return;
         };
+        if let Some(reason) = self.write_block(Some(&row.id)) {
+            self.content.error = Some(reason.into());
+            return;
+        }
+        let lease = match launch::acquire_row_write_leases(&self.root, &row.profile, &game_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.content.error = Some("游戏正在使用这个版本，退出游戏后再更新".into());
+                return;
+            }
+            Err(e) => {
+                self.content.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         let kind = self.content.kind;
         let loader = mod_loader(row.loader).unwrap_or(mods::Loader::Fabric);
         let mc = row.mc.clone();
@@ -78,6 +93,7 @@ impl App {
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Mods);
+        self.busy_row = Some(row.id.clone());
         self.activity = Some(
             Activity::new(format!("{} 个更新", candidates.len()), "更新内容")
                 .expect(crate::activity::plan::CONTENT),
@@ -94,6 +110,7 @@ impl App {
             })
         };
         cancel::spawn(token, move || {
+            let _lease = lease;
             if let Err(e) = rollback::backup_extra(&game_dir, "更新内容前", &loader_files) {
                 if let Ok(tx) = tx.lock() {
                     let _ = tx.send(Msg::ModsFailed(format!("无法创建恢复点: {e}")));
@@ -676,9 +693,34 @@ impl App {
             reveal_file(&path);
         }
         for (entry, enabled) in toggles {
+            let profile = self
+                .content
+                .row
+                .as_ref()
+                .map(|r| r.profile.clone())
+                .unwrap_or_else(|| {
+                    game_dir
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            let lease = match launch::acquire_row_write_leases(&self.root, &profile, &game_dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    self.content.error = Some("游戏正在使用这个版本，退出游戏后再修改".into());
+                    break;
+                }
+                Err(e) => {
+                    self.content.error = Some(format!("无法锁定版本目录：{e}"));
+                    break;
+                }
+            };
             let mut copy = entry.clone();
             copy.enabled = !enabled;
-            match installed::set_enabled(&game_dir, &mut copy, enabled) {
+            let res = installed::set_enabled(&game_dir, &mut copy, enabled);
+            drop(lease);
+            match res {
                 Ok(()) => {
                     self.content.notice = Some(format!(
                         "{} {}",
@@ -721,9 +763,33 @@ impl App {
             self.content.error = Some(self.busy_reason().into());
             return;
         }
+        let profile = self
+            .content
+            .row
+            .as_ref()
+            .map(|r| r.profile.clone())
+            .unwrap_or_else(|| {
+                game_dir
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &game_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.content.error = Some("游戏正在使用这个版本，退出游戏后再删除".into());
+                return;
+            }
+            Err(e) => {
+                self.content.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Files);
+        self.busy_row = self.content.row.as_ref().map(|r| r.id.clone());
         let label = match deletes.as_slice() {
             [one] => format!("删除 {}", one.name),
             many => format!("删除 {} 个文件", many.len()),
@@ -734,6 +800,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         cancel::spawn(token, move || {
+            let _lease = lease;
             let mut done = ContentDone {
                 on_content: true,
                 ..Default::default()
@@ -883,8 +950,8 @@ pub(crate) fn installed_row(
                         egui::Button::new(
                             egui::RichText::new("可更新").size(13.0).color(t::accent()),
                         )
-                        .fill(t::tint(t::warn(), 0.14))
-                        .stroke(egui::Stroke::new(1.0, t::tint(t::warn(), 0.55)))
+                        .fill(t::tint(t::accent(), 0.14))
+                        .stroke(egui::Stroke::new(1.0, t::tint(t::accent(), 0.48)))
                         .corner_radius(motion::R)
                         .min_size(egui::vec2(52.0, 24.0)),
                     )

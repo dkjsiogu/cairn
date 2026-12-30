@@ -15,6 +15,14 @@ impl App {
     }
 
     pub(crate) fn enter_mods(&mut self, row: Option<Row>) {
+        self.enter_mods_inner(row, true);
+    }
+
+    pub(crate) fn enter_mods_no_browse(&mut self, row: Option<Row>) {
+        self.enter_mods_inner(row, false);
+    }
+
+    fn enter_mods_inner(&mut self, row: Option<Row>, browse: bool) {
         if self.page_locked() {
             return;
         }
@@ -67,7 +75,9 @@ impl App {
         self.notice = None;
         self.refresh_installed_keys();
         self.fetch_cf_categories(self.content.kind);
-        self.start_browse();
+        if browse {
+            self.start_browse();
+        }
     }
 
     /// 只读本地索引，用来在卡片上显示“已装”。比在线扫描快，也不会占用消息通道。
@@ -656,7 +666,7 @@ pub(crate) struct ContentState {
     pub(crate) rx: Option<mpsc::Receiver<Msg>>,
     /// 已安装扫描与更新检查单独走一条通道，避免覆盖浏览请求。
     pub(crate) scan_rx: Option<mpsc::Receiver<Msg>>,
-    pub(crate) icons: HashMap<String, egui::TextureHandle>,
+    pub(crate) icons: HashMap<String, (egui::TextureHandle, f64)>,
     pub(crate) icons_pending: HashSet<String>,
     pub(crate) cf_categories: HashMap<mods::ContentKind, Vec<mods::CurseCategory>>,
     pub(crate) cf_loading: HashSet<mods::ContentKind>,

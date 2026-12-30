@@ -63,9 +63,12 @@ pub struct App {
     pub servers: Vec<Server>,
     pub runtimes: HashMap<String, Option<Runtime>>,
     pub status: HashMap<String, Status>,
-    /// 正在开的服务器：开服命令发出去了，守护进程还没写状态。
-    pub launching: HashMap<String, Instant>,
+    /// 正在开的服务器：记录发起时刻与发起前旧状态的 `started_at`，
+    /// 防止残留的旧 `Crashed` 状态欺骗前端过早清除 `launching`。
+    pub launching: HashMap<String, (Instant, Option<u64>)>,
     pub selected: Option<String>,
+    /// 全局单调自增选择代次：每次切换选中服务器递增，彻底防止 A → B → A 异步串服。
+    pub selection_gen: u64,
     pub page: Page,
     pub tx: mpsc::Sender<Done>,
     pub rx: mpsc::Receiver<Done>,
@@ -143,6 +146,7 @@ impl App {
             status: HashMap::new(),
             launching: HashMap::new(),
             selected: prefs.selected.clone(),
+            selection_gen: 0,
             prefs,
             page: Page::Overview,
             tx,
@@ -229,12 +233,16 @@ impl App {
                 .entry(server.id.clone())
                 .or_insert_with(|| detect::detect(&server.dir));
         }
+        let prev_selected = self.selected.clone();
         if !self
             .servers
             .iter()
             .any(|s| Some(&s.id) == self.selected.as_ref())
         {
             self.selected = self.servers.first().map(|s| s.id.clone());
+        }
+        if self.selected != prev_selected {
+            self.selection_gen = self.selection_gen.wrapping_add(1);
         }
         self.poll_status(true);
         self.enter_page();
@@ -283,6 +291,7 @@ impl App {
 
     fn switch(&mut self, id: &str) {
         self.selected = Some(id.to_string());
+        self.selection_gen = self.selection_gen.wrapping_add(1);
         self.prefs.selected = self.selected.clone();
         self.prefs.save(&self.data);
         self.reset_pages();
@@ -365,15 +374,17 @@ impl App {
             self.error = Some("先同意 EULA".into());
             return;
         }
-        self.launching.insert(server.id.clone(), Instant::now());
+        let prev_started_at = self.current_status().started_at;
+        self.launching
+            .insert(server.id.clone(), (Instant::now(), prev_started_at));
         self.console = Default::default();
         let data = self.data.clone();
         let id = server.id.clone();
         self.run(
             move || daemon::spawn(&data, &server),
             move |app, result| {
-                app.launching.remove(&id);
                 if let Err(e) = result {
+                    app.launching.remove(&id);
                     app.error = Some(e.to_string());
                 }
                 app.poll_status(true);
@@ -439,7 +450,16 @@ impl App {
             {
                 self.pending.remove(&server.id);
             }
-            self.status.insert(server.id.clone(), next);
+            self.status.insert(server.id.clone(), next.clone());
+            // 仅当观察到新的 `started_at != prev_started_at` 的非 `Stopped` 状态，或超过 15s 超时才清除 `launching`。
+            if let Some((launched_at, prev_started_at)) = self.launching.get(&server.id).copied() {
+                let saw_new_run = next.state != State::Stopped
+                    && next.started_at.is_some()
+                    && next.started_at != prev_started_at;
+                if saw_new_run || launched_at.elapsed() >= Duration::from_secs(15) {
+                    self.launching.remove(&server.id);
+                }
+            }
         }
         if let Some((text, failed)) = finished {
             if failed {
@@ -615,29 +635,38 @@ impl App {
                 .collect();
             (paths, !i.raw.hovered_files.is_empty())
         });
-        if !dragging {
-            self.drop_hint = None;
-            return;
-        }
-        if self
-            .drop_hint
-            .as_ref()
-            .is_none_or(|(paths, _)| *paths != hovered)
+        let alpha = motion::animate_eased(
+            ui.ctx(),
+            egui::Id::unique("cairn_server_drop_overlay"),
+            dragging,
+            0.14,
+        );
+        if dragging
+            && self
+                .drop_hint
+                .as_ref()
+                .is_none_or(|(paths, _)| *paths != hovered)
         {
             let text = self.describe_drop(&hovered);
             self.drop_hint = Some((hovered, text));
+        }
+        if alpha <= 0.01 {
+            if !dragging {
+                self.drop_hint = None;
+            }
+            return;
         }
         let Some((_, text)) = &self.drop_hint else {
             return;
         };
         let rect = ui.max_rect();
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, t::tint(t::bg(), 0.88));
+        painter.rect_filled(rect, 0.0, t::tint(t::bg(), 0.88 * alpha));
         let zone = rect.shrink(24.0);
         painter.rect_stroke(
             zone,
             motion::R,
-            egui::Stroke::new(1.5, t::tint(t::accent(), 0.7)),
+            egui::Stroke::new(1.5, t::tint(t::accent(), 0.7 * alpha)),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -645,14 +674,14 @@ impl App {
             egui::Align2::CENTER_CENTER,
             "松开导入",
             egui::FontId::new(22.0, display_family()),
-            t::ink(),
+            t::tint(t::ink(), alpha),
         );
         painter.text(
             zone.center() + egui::vec2(0.0, 18.0),
             egui::Align2::CENTER_CENTER,
             text,
             egui::FontId::proportional(14.0),
-            t::accent(),
+            t::tint(t::accent(), alpha),
         );
     }
 
@@ -1098,6 +1127,7 @@ impl App {
         let enter = transition::modal_enter(ctx, id);
         let has_server = self.server().is_some();
         let area = egui::Area::new(id)
+            .fade_in(false)
             .order(egui::Order::Middle)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(egui::pos2(stage.center().x, stage.bottom() - 12.0))
@@ -1187,14 +1217,38 @@ fn is_jar(path: &Path) -> bool {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tasks();
+        self.poll_status(false);
+        self.refresh_stale();
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused && !self.modal_open() {
+            // 回到窗口：别的程序改的东西直接反映出来。
+            self.enter_page();
+        }
+        self.focused = focused;
+        let busy = self.status.values().any(|s| {
+            matches!(
+                s.state,
+                State::Starting
+                    | State::Running
+                    | State::Stopping
+                    | State::Working
+                    | State::Waiting
+            )
+        }) || !self.launching.is_empty();
+        if self.task.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if busy {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         t::sync(&ctx);
         motion::set_reduced(self.prefs.reduce_motion);
-        self.poll_tasks();
-        self.poll_status(false);
         self.drain_icons(&ctx);
-        self.refresh_stale();
         self.shortcuts(&ctx);
         let dropped: Vec<PathBuf> = ctx
             .input_mut(|i| std::mem::take(&mut i.raw.dropped_files))
@@ -1206,21 +1260,6 @@ impl eframe::App for App {
             self.drop_hint = None;
             self.handle_drop(dropped);
         }
-        let focused = ctx.input(|i| i.focused);
-        if focused && !self.focused && !self.modal_open() {
-            // 回到窗口：别的程序改的东西直接反映出来。
-            self.enter_page();
-        }
-        self.focused = focused;
-        let busy =
-            self.status.values().any(|s| s.state != State::Stopped) || !self.launching.is_empty();
-        ctx.request_repaint_after(Duration::from_millis(if self.task.is_some() {
-            120
-        } else if busy {
-            500
-        } else {
-            5000
-        }));
 
         self.sidebar(ui);
         let mut stage = ctx.content_rect();

@@ -13,6 +13,12 @@ pub(crate) struct Duplicate {
     error: Option<String>,
 }
 
+impl Duplicate {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
 enum DuplicateMsg {
     Progress(Progress),
     Done(Result<String, String>),
@@ -54,6 +60,7 @@ impl App {
         dup.rx = None;
         dup.progress = None;
         self.busy = None;
+        self.busy_row = None;
         self.activity = None;
         match result {
             Ok(name) => {
@@ -71,6 +78,16 @@ impl App {
     }
 
     fn start_duplicate(&mut self) {
+        let Some(from_id) = self.duplicate.as_ref().map(|d| d.from.clone()) else {
+            return;
+        };
+        if let Some(reason) = self.write_block(Some(&from_id)) {
+            if let Some(dup) = &mut self.duplicate {
+                dup.error = Some(reason.into());
+            }
+            return;
+        }
+        // Core 的 versions::duplicate 内部按确定性顺序锁定源共享锁 + 目标排他锁，避免外层重复加锁自阻塞。
         let Some(dup) = &mut self.duplicate else {
             return;
         };
@@ -79,6 +96,7 @@ impl App {
         dup.rx = Some(rx);
         dup.error = None;
         self.busy = Some(Task::Files);
+        self.busy_row = Some(from.clone());
         let token = cancel::reset();
         let root = self.root.clone();
         let ctx = self.ctx.clone();
@@ -97,7 +115,15 @@ impl App {
     }
 
     pub(crate) fn duplicate_overlay(&mut self, ctx: &egui::Context) {
-        let busy_block = self.write_block(None).filter(|_| self.busy.is_some());
+        if self.duplicate.is_none() {
+            return;
+        }
+        let from_id = self
+            .duplicate
+            .as_ref()
+            .map(|d| d.from.clone())
+            .unwrap_or_default();
+        let busy_block = self.write_block(Some(&from_id));
         let Some(dup) = &mut self.duplicate else {
             return;
         };

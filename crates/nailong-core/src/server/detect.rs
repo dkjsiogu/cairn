@@ -370,14 +370,14 @@ pub fn command(dir: &Path, runtime: &Runtime, java: &JavaRuntime) -> std::proces
     cmd
 }
 
-/// `user_jvm_args.txt` 里的参数（去掉注释）。
+/// `user_jvm_args.txt` 里的参数（去掉整行与行内 `#` 注释）。
 pub fn jvm_args(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .flat_map(crate::tuning::split_args)
+        .flat_map(|l| arg_spans(l).into_iter().map(|(_, _, val)| val))
         .collect()
 }
 
@@ -404,7 +404,7 @@ fn parse_size(text: &str) -> Option<u32> {
     u32::try_from(mb).ok()
 }
 
-/// 改最大堆：别的参数和注释都不动。`-Xms` 大于新值时跟着改小，不然开不起来。
+/// 改最大堆：原位替换 `-Xmx` / `-Xms` token 区间，保留其他参数的引号、空白与注释。
 pub fn set_heap(dir: &Path, mb: u32) -> Result<()> {
     let path = dir.join("user_jvm_args.txt");
     let text = match std::fs::read_to_string(&path) {
@@ -419,25 +419,77 @@ pub fn set_heap(dir: &Path, mb: u32) -> Result<()> {
             lines.push(line.to_string());
             continue;
         }
-        let words: Vec<String> = line
-            .split(' ')
-            .map(|word| {
-                if word.starts_with("-Xmx") {
-                    found = true;
-                    format!("-Xmx{mb}M")
-                } else if let Some(size) = word.strip_prefix("-Xms").and_then(parse_size) {
-                    format!("-Xms{}M", size.min(mb))
-                } else {
-                    word.to_string()
-                }
-            })
-            .collect();
-        lines.push(words.join(" "));
+        let mut out = String::with_capacity(line.len() + 16);
+        let mut cursor = 0usize;
+        for (start, end, unquoted) in arg_spans(line) {
+            out.push_str(&line[cursor..start]);
+            if unquoted.starts_with("-Xmx") {
+                found = true;
+                out.push_str(&format!("-Xmx{mb}M"));
+            } else if let Some(size) = unquoted.strip_prefix("-Xms").and_then(parse_size) {
+                out.push_str(&format!("-Xms{}M", size.min(mb)));
+            } else {
+                out.push_str(&line[start..end]);
+            }
+            cursor = end;
+        }
+        out.push_str(&line[cursor..]);
+        lines.push(out);
     }
     if !found {
         lines.push(format!("-Xmx{mb}M"));
     }
     crate::paths::write_atomic(&path, (lines.join("\n") + "\n").as_bytes())
+}
+
+/// 扫描单行里的参数字节区间 `(start, end, unquoted_value)`，尊重单双引号而不篡改无关参数。
+fn arg_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.peek().copied() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let start = idx;
+        let mut end = idx;
+        let mut quote = None;
+        let mut val = String::new();
+        while let Some((i, c)) = chars.peek().copied() {
+            match quote {
+                Some(q) if c == q => {
+                    quote = None;
+                    chars.next();
+                    end = i + c.len_utf8();
+                }
+                Some(_) => {
+                    val.push(c);
+                    chars.next();
+                    end = i + c.len_utf8();
+                }
+                None if c == '#' => {
+                    // 非引号内的 `#` 起视为行内注释，绝不当作参数解析。
+                    if !val.is_empty() || end > start {
+                        out.push((start, end, val));
+                    }
+                    return out;
+                }
+                None if c == '"' || c == '\'' => {
+                    quote = Some(c);
+                    chars.next();
+                    end = i + c.len_utf8();
+                }
+                None if c.is_whitespace() => break,
+                None => {
+                    val.push(c);
+                    chars.next();
+                    end = i + c.len_utf8();
+                }
+            }
+        }
+        out.push((start, end, val));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -503,6 +555,21 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         set_heap(&dir, 2048).unwrap();
+        assert_eq!(heap_mb(&dir), Some(2048));
+        // 带引号、制表符与多空格的参数不会重复追加 -Xmx，且无关参数原样保留引号与空白。
+        std::fs::write(&path, "\"-Xms4G\"\t  \"-Xmx4G\"  -Dlabel=\"a b\"\n").unwrap();
+        set_heap(&dir, 3072).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(updated.matches("-Xmx").count(), 1, "{updated}");
+        assert_eq!(heap_mb(&dir), Some(3072));
+        assert_eq!(updated, "-Xms3072M\t  -Xmx3072M  -Dlabel=\"a b\"\n");
+        // 行内 `#` 注释中的 `-Xmx` 绝不被误改或误认作真实堆参数。
+        std::fs::write(&path, "-XX:+UseG1GC # -Xmx8G 注释\n").unwrap();
+        assert_eq!(heap_mb(&dir), None);
+        set_heap(&dir, 2048).unwrap();
+        let with_comment = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(with_comment, "-XX:+UseG1GC # -Xmx8G 注释\n-Xmx2048M\n");
+        std::fs::write(&path, "-Xmx2G # -Xmx8G\n").unwrap();
         assert_eq!(heap_mb(&dir), Some(2048));
         std::fs::remove_dir_all(dir).unwrap();
     }

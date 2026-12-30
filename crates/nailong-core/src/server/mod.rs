@@ -109,14 +109,18 @@ impl Data {
         self.dir.join("servers.json")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join("servers.lock")
+    }
+
     /// 登记的全部服务器。文件坏了要报错，不能当成空的再写回去。
     pub fn load(&self) -> Result<Vec<Server>> {
-        let mut servers = self.load_all()?;
+        let mut servers = self.load_all_unlocked()?;
         servers.retain(|s| !s.hidden);
         Ok(servers)
     }
 
-    fn load_all(&self) -> Result<Vec<Server>> {
+    fn load_all_unlocked(&self) -> Result<Vec<Server>> {
         let path = self.registry();
         match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| crate::error::json(path, e)),
@@ -125,10 +129,15 @@ impl Data {
         }
     }
 
-    fn save(&self, servers: &[Server]) -> Result<()> {
+    fn save_unlocked(&self, servers: &[Server]) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(servers)
             .map_err(|e| Error::Plain(format!("服务器列表序列化失败: {e}")))?;
         write_atomic_private(&self.registry(), &bytes)
+    }
+
+    #[cfg(test)]
+    fn save(&self, servers: &[Server]) -> Result<()> {
+        crate::lock::with_file_lock(&self.lock_path(), || self.save_unlocked(servers))
     }
 
     pub fn get(&self, id: &str) -> Result<Server> {
@@ -142,46 +151,52 @@ impl Data {
     pub fn adopt(&self, dir: &Path, name: Option<&str>) -> Result<Server> {
         let dir = crate::paths::canonical(dir).map_err(|e| crate::error::io(dir, e))?;
         detect::detect(&dir).ok_or_else(|| Error::Plain("这个文件夹里没有能开的服务端".into()))?;
-        let mut servers = self.load_all()?;
-        if let Some(found) = servers.iter_mut().find(|s| s.dir == dir) {
-            found.hidden = false;
-            let found = found.clone();
-            self.save(&servers)?;
-            return Ok(found);
-        }
-        let name = name
-            .map(str::to_string)
-            .or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "服务器".into());
-        let server = Server {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            name,
-            dir,
-            settings: Settings::default(),
-            hidden: false,
-        };
-        servers.push(server.clone());
-        self.save(&servers)?;
-        Ok(server)
+        crate::lock::with_file_lock(&self.lock_path(), || {
+            let mut servers = self.load_all_unlocked()?;
+            if let Some(found) = servers.iter_mut().find(|s| s.dir == dir) {
+                found.hidden = false;
+                let found = found.clone();
+                self.save_unlocked(&servers)?;
+                return Ok(found);
+            }
+            let name = name
+                .map(str::to_string)
+                .or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_else(|| "服务器".into());
+            let server = Server {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                name,
+                dir,
+                settings: Settings::default(),
+                hidden: false,
+            };
+            servers.push(server.clone());
+            self.save_unlocked(&servers)?;
+            Ok(server)
+        })
     }
 
     pub fn update(&self, server: &Server) -> Result<()> {
-        let mut servers = self.load_all()?;
-        let slot = servers
-            .iter_mut()
-            .find(|s| s.id == server.id)
-            .ok_or_else(|| Error::Plain("找不到这台服务器".into()))?;
-        *slot = server.clone();
-        self.save(&servers)
+        crate::lock::with_file_lock(&self.lock_path(), || {
+            let mut servers = self.load_all_unlocked()?;
+            let slot = servers
+                .iter_mut()
+                .find(|s| s.id == server.id)
+                .ok_or_else(|| Error::Plain("找不到这台服务器".into()))?;
+            *slot = server.clone();
+            self.save_unlocked(&servers)
+        })
     }
 
     /// 从列表里去掉，服务端文件夹和快照都不动。
     pub fn forget(&self, id: &str) -> Result<()> {
-        let mut servers = self.load_all()?;
-        for server in servers.iter_mut().filter(|s| s.id == id) {
-            server.hidden = true;
-        }
-        self.save(&servers)
+        crate::lock::with_file_lock(&self.lock_path(), || {
+            let mut servers = self.load_all_unlocked()?;
+            for server in servers.iter_mut().filter(|s| s.id == id) {
+                server.hidden = true;
+            }
+            self.save_unlocked(&servers)
+        })
     }
 }
 

@@ -19,6 +19,7 @@ pub struct OverviewState {
     eula: bool,
     agree: bool,
     loaded: bool,
+    epoch: u64,
 }
 
 impl App {
@@ -31,8 +32,11 @@ impl App {
             return;
         }
         self.overview.loading = true;
+        self.overview.epoch = self.overview.epoch.wrapping_add(1);
+        let epoch = self.overview.epoch;
         let running = self.is_up();
         let id = server.id.clone();
+        let sel_gen = self.selection_gen;
         self.run(
             move || {
                 let props = server.properties();
@@ -45,10 +49,13 @@ impl App {
                 )
             },
             move |app, (warnings, crashes, heap, max, eula)| {
-                app.overview.loading = false;
-                if app.selected.as_ref() != Some(&id) {
+                if app.selection_gen != sel_gen
+                    || app.selected.as_ref() != Some(&id)
+                    || app.overview.epoch != epoch
+                {
                     return;
                 }
+                app.overview.loading = false;
                 let o = &mut app.overview;
                 o.warnings = warnings;
                 o.crashes = crashes;

@@ -458,6 +458,12 @@ impl App {
 
     /// 换成新版本并重新打开。
     fn restart_to_new(&mut self) {
+        if self.has_active_destructive_work() {
+            let msg = "正在写入文件，请等待完成后再重启更新";
+            self.update.error = Some(msg.into());
+            self.error = Some(msg.into());
+            return;
+        }
         self.save_ui_config();
         let result = match self.update.kind {
             Install::Exe => update::apply_staged(&self.root.cache(), true).and_then(|applied| {
@@ -498,6 +504,7 @@ impl App {
             .map(|release| plain_notes(&release.notes));
         let kind = self.update.kind;
         let playing = self.any_game();
+        let writing = self.has_active_destructive_work();
         let mut close = false;
         let mut skip = false;
         let mut start = false;
@@ -508,6 +515,7 @@ impl App {
         let modal_id = egui::Id::unique("update_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(elevated_modal_frame())
             .show(ctx, |ui| {
@@ -622,13 +630,25 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.update.ready.is_some() {
+                            let can_restart = !playing && !writing;
                             let response = ui.scope(|ui| {
-                                motion::primary_sized(ui, "现在重启", !playing, 100.0, 32.0, 12.0)
+                                motion::primary_sized(
+                                    ui,
+                                    "现在重启",
+                                    can_restart,
+                                    100.0,
+                                    32.0,
+                                    12.0,
+                                )
                             });
                             if response.inner {
                                 restart = true;
                             }
-                            if playing {
+                            if writing {
+                                response
+                                    .response
+                                    .on_hover_text("正在写入文件，请等待完成后再重启更新");
+                            } else if playing {
                                 response
                                     .response
                                     .on_hover_text("游戏运行中，退出游戏后再重启");

@@ -19,6 +19,12 @@ pub(crate) struct ChunkRollback {
     error: Option<String>,
 }
 
+impl ChunkRollback {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
 impl App {
     pub(crate) fn open_chunk_rollback(&mut self, world: &str, snapshot: &snapshots::Snapshot) {
         let Some(row) = self.worlds.row.as_ref() else {
@@ -100,6 +106,10 @@ impl App {
             return;
         };
         let blocked = self.write_block(Some(&row_id));
+        let profile = self
+            .row(&row_id)
+            .map(|r| r.profile.clone())
+            .unwrap_or_else(|| row_id.clone());
         let Some(dialog) = &mut self.chunks else {
             return;
         };
@@ -159,11 +169,23 @@ impl App {
                 dialog.world.clone(),
                 dialog.snapshot_id.clone(),
             );
+            let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    dialog.error = Some("游戏正在使用这个版本，退出游戏后再回档区块".into());
+                    return;
+                }
+                Err(e) => {
+                    dialog.error = Some(format!("无法锁定版本目录：{e}"));
+                    return;
+                }
+            };
             let (tx, rx) = mpsc::channel();
             dialog.rx = Some(rx);
             dialog.error = None;
             let ctx = ctx.clone();
             std::thread::spawn(move || {
+                let _lease = lease;
                 let result =
                     snapshots::restore_chunks(&dir, &world, &id, &area).map_err(|e| e.to_string());
                 let _ = tx.send(result);

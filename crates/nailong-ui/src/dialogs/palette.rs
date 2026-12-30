@@ -15,10 +15,18 @@ enum Action {
     Select(String),
     /// 直接启动这个版本。
     Launch(String),
+    /// 用指定账户启动指定版本（多开）。
+    LaunchAs(String, String),
     /// 启动当前版本并进这个世界。
     EnterWorld(String, String),
+    /// 启动当前版本并直连服务器。
+    ConnectServer(String, String),
     /// 到存档页看这个世界。
     ShowWorld(String, String),
+    /// 打开指定运行中会话的日志。
+    OpenSessionLog(launch::SessionId),
+    /// 结束指定运行中会话。
+    StopSession(launch::SessionId),
     Go(Nav),
     Install,
     Discover,
@@ -114,49 +122,115 @@ impl App {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn palette_item_titles(&mut self) -> Vec<String> {
+        self.palette_items().into_iter().map(|i| i.title).collect()
+    }
+
     /// 现在能做的事。打开面板时列一次：版本、当前版本的世界、页面、常用操作、账户。
     fn palette_items(&mut self) -> Vec<Item> {
         let mut items = Vec::new();
         let current = self.selected_row();
-        // 版本：最近玩过的在前（列表本来就是这个顺序）。
+        // 运行中会话：查看日志与结束。
+        for session in &self.play.sessions {
+            items.push(
+                Item::new(
+                    format!("查看日志 · {}", session.player.name),
+                    "运行中",
+                    Action::OpenSessionLog(session.id),
+                )
+                .detail(format!(
+                    "{} · {}",
+                    session.row_id,
+                    session.status_with_target()
+                ))
+                .keys("log session running 日志"),
+            );
+            items.push(
+                Item::new(
+                    format!("结束 · {}", session.player.name),
+                    "运行中",
+                    Action::StopSession(session.id),
+                )
+                .detail(session.row_id.clone())
+                .keys("stop kill session 结束 关闭"),
+            );
+        }
+        // 版本：最近玩过的在前（列表本来就是这个顺序）。Ctrl+Enter 允许多开直启。
         for row in &self.rows {
             let mut item = Item::new(row.id.clone(), "版本", Action::Select(row.id.clone()))
-                .detail(match self.session(&row.id) {
-                    Some(session) => format!("{} · {}", row_kind(row), session.status()),
-                    None => row_kind(row),
+                .detail(match self.sessions_for_row(&row.id).as_slice() {
+                    [] => row_kind(row),
+                    [only] => format!("{} · {}", row_kind(row), only.status()),
+                    many => format!("{} · {} 个实例运行中", row_kind(row), many.len()),
                 });
-            if row.health.missing == 0 && !self.is_running(&row.id) {
+            if row.health.missing == 0 {
                 item.launchable = Some(row.id.clone());
             }
             items.push(item);
         }
         if let Some(row) = &current {
-            if row.health.missing == 0 && !self.is_running(&row.id) {
+            if row.health.missing == 0 {
+                let default_player = self.resolve_launch_account(&row.id, None);
                 items.push(
                     Item::new("开始游戏", "操作", Action::Launch(row.id.clone()))
-                        .detail(row.id.clone())
+                        .detail(format!("{} · {}", row.id, default_player.name))
                         .keys("play launch start 启动"),
                 );
+                for acc in &self.accounts.list {
+                    // 不重复列出当前默认解析出的启动账户。
+                    if default_player.account_id.as_deref() == Some(acc.id.as_str()) {
+                        continue;
+                    }
+                    items.push(
+                        Item::new(
+                            format!("以 {} 启动 {}", acc.name, row.id),
+                            "操作",
+                            Action::LaunchAs(row.id.clone(), acc.id.clone()),
+                        )
+                        .detail(acc.kind_label())
+                        .keys("play launch multi account 多开 启动 换号"),
+                    );
+                }
             }
-            // 当前版本的世界：能直接进的直接进，不能的去存档页。
-            let quick = self.quick_play_ok(row) && !self.is_running(&row.id);
+            // 当前版本的世界与服务器直连。
+            let quick_ok = self.quick_play_ok(row);
             let mut worlds = saves::worlds(&row.game_dir).unwrap_or_default();
             worlds.truncate(30);
             for world in worlds {
-                let action = if quick {
+                let busy_by = self.world_running_by(&row.game_dir, &world.name);
+                let action = if quick_ok && busy_by.is_none() {
                     Action::EnterWorld(row.id.clone(), world.name.clone())
                 } else {
                     Action::ShowWorld(row.id.clone(), world.name.clone())
                 };
                 items.push(
                     Item::new(world.name.clone(), "世界", action)
-                        .detail(if quick {
+                        .detail(if let Some(who) = busy_by {
+                            format!("{who} 正在游玩 · {}", human_age(world.modified))
+                        } else if quick_ok {
                             format!("开始游戏并进入 · {}", human_age(world.modified))
                         } else {
                             format!("快照和备份 · {}", human_age(world.modified))
                         })
                         .keys("world save 存档"),
                 );
+            }
+            if row.health.missing == 0 {
+                for server in nailong_core::shots::saved_servers(&row.game_dir)
+                    .into_iter()
+                    .take(20)
+                {
+                    items.push(
+                        Item::new(
+                            server.name.clone(),
+                            "服务器",
+                            Action::ConnectServer(row.id.clone(), server.address.clone()),
+                        )
+                        .detail(format!("启动并直连 · {}", server.address))
+                        .keys("server connect ip 服务器 直连"),
+                    );
+                }
             }
         }
         for nav in Nav::ALL {
@@ -318,22 +392,31 @@ impl App {
         // 输了词：再给两条「拿这个词去搜」，放在最后。
         let typed = palette.query.trim().to_string();
         let has_target = self.selected.is_some();
-        let extra: Vec<Item> = if typed.is_empty() || !has_target {
-            Vec::new()
-        } else {
-            vec![
-                Item::new(
-                    format!("在已安装的内容里找「{typed}」"),
-                    "内容",
-                    Action::FindInstalled,
-                ),
-                Item::new(
-                    format!("去发现里搜「{typed}」"),
-                    "内容",
-                    Action::SearchOnline,
-                ),
-            ]
-        };
+        let mut extra: Vec<Item> = Vec::new();
+        if !typed.is_empty() && has_target {
+            if is_valid_server_address(&typed)
+                && let Some(row_id) = self.selected.clone()
+            {
+                extra.push(
+                    Item::new(
+                        format!("启动并直连服务器「{typed}」"),
+                        "服务器",
+                        Action::ConnectServer(row_id, typed.clone()),
+                    )
+                    .detail("使用当前版本直接连接"),
+                );
+            }
+            extra.push(Item::new(
+                format!("在已安装的内容里找「{typed}」"),
+                "内容",
+                Action::FindInstalled,
+            ));
+            extra.push(Item::new(
+                format!("去发现里搜「{typed}」"),
+                "内容",
+                Action::SearchOnline,
+            ));
+        }
         let total = shown.len() + extra.len();
         palette.cursor = palette.cursor.min(total.saturating_sub(1));
 
@@ -367,7 +450,7 @@ impl App {
         let id = egui::Id::unique("palette");
         let modal_enter = transition::modal_enter(ctx, id);
         let modal = egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).anchor(
+            .area(egui::Modal::default_area(id).fade_in(false).anchor(
                 egui::Align2::CENTER_TOP,
                 [0.0, (screen.height() * 0.14).max(48.0)],
             ))
@@ -548,11 +631,23 @@ impl App {
                     self.launch_row(&row, None);
                 }
             }
+            Action::LaunchAs(id, acc_id) => {
+                if let Some(row) = self.row(&id) {
+                    self.launch_row_with(&row, Some(acc_id), None, false);
+                }
+            }
             Action::EnterWorld(id, world) => {
                 if let Some(row) = self.row(&id) {
                     self.launch_row(&row, Some(launch::QuickPlay::World(world)));
                 }
             }
+            Action::ConnectServer(id, addr) => {
+                if let Some(row) = self.row(&id) {
+                    self.launch_row(&row, Some(launch::QuickPlay::Server(addr)));
+                }
+            }
+            Action::OpenSessionLog(sid) => self.open_game_log(sid),
+            Action::StopSession(sid) => self.play.stop_modal = Some(sid),
             Action::ShowWorld(id, world) => {
                 if let Some(row) = self.row(&id) {
                     self.open_saves(row);
@@ -628,6 +723,72 @@ impl App {
     }
 }
 
+/// 严格判断输入是否像合法的 Minecraft 服务器地址（可选 `:port` 1..=65535）。
+pub(crate) fn is_valid_server_address(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) || !s.is_ascii() {
+        return false;
+    }
+    let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        let Some(p) = after.strip_prefix(':') else {
+            return false;
+        };
+        return parse_port(p);
+    } else if let Some((h, p)) = s.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (s, None)
+    };
+    if let Some(p) = port_str
+        && !parse_port(p)
+    {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // 域名：至少包含一个点，标签 1..=63，仅 ASCII 字母/数字/连字符，首尾不能为连字符，TLD 含字母。
+    if !host.contains('.') || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return false;
+    }
+    labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn parse_port(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
 /// 面板里的一行：选中带雾蓝左竖条，右侧低饱和哑光语义类别徽章。
 fn palette_row(ui: &mut egui::Ui, item: &Item, active: bool) -> egui::Response {
     let (rect, response) =
@@ -642,8 +803,8 @@ fn palette_row(ui: &mut egui::Ui, item: &Item, active: bool) -> egui::Response {
     }
     let kind_font = egui::FontId::proportional(11.0);
     let semantic = match item.kind {
-        "版本" => Some(t::accent()),
-        "世界" => Some(t::ok()),
+        "版本" | "服务器" => Some(t::accent()),
+        "世界" | "运行中" => Some(t::ok()),
         "操作" => Some(t::warn()),
         "账户" => Some(t::loader_tone("forge")),
         _ => None,

@@ -34,6 +34,7 @@ impl App {
         let modal_id = egui::Id::unique("data_dir_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(crate::dialogs::account::modal_frame())
             .show(ctx, |ui| {
@@ -125,7 +126,8 @@ impl App {
                 );
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ready = self.data_dir.picked.is_some() && self.busy.is_none();
+                    let blocked = self.has_active_destructive_work() || self.any_game();
+                    let ready = self.data_dir.picked.is_some() && !blocked;
                     if motion::primary_sized(ui, "换过去", ready, 96.0, 32.0, 12.0) {
                         switch = Some(self.data_dir.picked.clone());
                     }
@@ -148,8 +150,9 @@ impl App {
             self.data_dir.error = None;
         }
         if let Some(target) = switch {
-            if let Some(reason) = self.write_block(None) {
-                self.data_dir.error = Some(reason.into());
+            if self.has_active_destructive_work() || self.any_game() {
+                self.data_dir.error =
+                    Some("游戏运行中或正在写入文件，请等待完成后再切换数据目录".into());
             } else {
                 match self.switch_data_dir(target.as_deref()) {
                     Ok(()) => std::process::exit(0),
@@ -164,6 +167,9 @@ impl App {
 
     /// 带上账户和设置，记下新的数据目录，重新打开。`None` 是回到默认位置。
     fn switch_data_dir(&mut self, target: Option<&Path>) -> Result<(), String> {
+        if self.has_active_destructive_work() || self.any_game() {
+            return Err("游戏运行中或正在写入文件，请等待完成后再切换数据目录".into());
+        }
         let dest = target
             .map(Path::to_path_buf)
             .unwrap_or_else(Root::default_root);

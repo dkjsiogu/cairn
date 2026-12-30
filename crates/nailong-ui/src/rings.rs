@@ -44,6 +44,7 @@ pub struct ModDot {
 }
 
 pub struct Data {
+    pub version_key: u64,
     pub state: State,
     /// 文件完整度或安装进度，0..=1。
     pub fraction: f32,
@@ -233,12 +234,31 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
+    // 切换版本时对 Mod 环与快照环施加 150ms 柔和淡入与微扩 (0.97 -> 1.0)。
+    let ver_state_id = id.with("ver_transition");
+    let now = ctx.input(|input| input.time);
+    let ver_started = match ctx.data(|d| d.get_temp::<(u64, f64)>(ver_state_id)) {
+        Some((prev, at)) if prev == data.version_key => at,
+        Some(_) => {
+            ctx.data_mut(|d| d.insert_temp(ver_state_id, (data.version_key, now)));
+            now
+        }
+        None => {
+            ctx.data_mut(|d| d.insert_temp(ver_state_id, (data.version_key, now - 1.0)));
+            now - 1.0
+        }
+    };
+    let ver_t = motion::fade_in_since(&ctx, ver_started, 0.15);
+    let ver_scale = egui::lerp(0.97..=1.0, ver_t);
+
     // 每层的高亮程度。
     let amount = |layer: Layer| {
-        if motion::reduced() {
-            return if hot == Some(layer) { 1.0 } else { 0.0 };
-        }
-        ctx.animate_bool_with_time(id.with(("hot", layer as u8)), hot == Some(layer), 0.18)
+        motion::animate_eased(
+            &ctx,
+            id.with(("hot", layer as u8)),
+            hot == Some(layer),
+            0.18,
+        )
     };
     let hot_amounts = LAYERS.map(amount);
     let visibility = |layer: Layer| {
@@ -251,16 +271,9 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
         1.0 - others * 0.78
     };
 
-    let warn_amount = if motion::reduced() {
-        f32::from(data.state == State::Missing)
-    } else {
-        ctx.animate_bool_with_time(id.with("warn"), data.state == State::Missing, 0.4)
-    };
-    let run_amount = if motion::reduced() {
-        f32::from(data.state == State::Running)
-    } else {
-        ctx.animate_bool_with_time(id.with("run"), data.state == State::Running, 0.4)
-    };
+    let warn_amount =
+        motion::animate_eased(&ctx, id.with("warn"), data.state == State::Missing, 0.4);
+    let run_amount = motion::animate_eased(&ctx, id.with("run"), data.state == State::Running, 0.4);
     let state_color = motion::mix(
         motion::mix(t::accent(), t::ok(), run_amount),
         t::warn(),
@@ -269,14 +282,34 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
     let time = ctx.input(|input| input.time) as f32;
     let painter = ui.painter_at(rect.expand(8.0));
 
-    // 运行中：从中心缓慢向外扩散。窗口失焦时不动。
+    // 运行中：首次进入运行态或切换至运行中版本时播放一轮 3.2 秒轻柔欢迎脉冲，
+    // 随后静息在沉稳哑光绿，消除永久 33ms 重绘以达成 0.0% 闲置 CPU。
     let focused = ctx.input(|input| input.focused);
-    if data.state == State::Running && !motion::reduced() && focused {
-        let phase = (time / 2.6).rem_euclid(1.0);
+    let pulse_id = id.with("run_pulse");
+    let pulse_started = match ctx.data(|d| d.get_temp::<(u64, State, f64)>(pulse_id)) {
+        Some((prev_key, prev_state, at))
+            if prev_key == data.version_key && prev_state == data.state =>
+        {
+            at
+        }
+        _ => {
+            ctx.data_mut(|d| d.insert_temp(pulse_id, (data.version_key, data.state, now)));
+            now
+        }
+    };
+    let pulse_elapsed = (now - pulse_started).max(0.0);
+    const RUN_PULSE_SECS: f64 = 3.2;
+    if data.state == State::Running
+        && !motion::reduced()
+        && focused
+        && pulse_elapsed < RUN_PULSE_SECS
+    {
+        let phase = (pulse_elapsed / RUN_PULSE_SECS) as f32;
+        let eased = motion::ease_out_cubic(phase);
         painter.circle_stroke(
             center,
-            (24.0 + phase * 96.0) * scale,
-            Stroke::new(1.0, t::tint(state_color, (1.0 - phase) * 0.6)),
+            (24.0 + eased * 96.0) * scale,
+            Stroke::new(1.0, t::tint(state_color, (1.0 - phase) * 0.52)),
         );
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
@@ -287,14 +320,15 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
         &ctx,
         id.with("saves"),
         if hot == Some(Layer::Saves) { 1.0 } else { 0.0 },
-        150.0,
-        16.0,
+        180.0,
+        26.0,
     );
-    let saves_fade = visibility(Layer::Saves);
+    let saves_fade = visibility(Layer::Saves) * ver_t;
+    let tick_r = TICK_R * ver_scale;
     if data.snapshots == 0 {
         painter.circle_stroke(
             center,
-            TICK_R * scale,
+            tick_r * scale,
             Stroke::new(1.0, t::tint(t::hairline(), saves_fade)),
         );
     } else {
@@ -315,8 +349,8 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
             };
             painter.line_segment(
                 [
-                    at(center, angle, TICK_R * grow * scale),
-                    at(center, angle, (TICK_R + length) * grow * scale),
+                    at(center, angle, tick_r * grow * scale),
+                    at(center, angle, (tick_r + length) * grow * scale),
                 ],
                 Stroke::new(1.0 + saves_hot * 0.4, t::tint(color, saves_fade)),
             );
@@ -324,12 +358,13 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
     }
 
     // Mod 环
-    let mods_fade = visibility(Layer::Mods);
+    let mods_fade = visibility(Layer::Mods) * ver_t;
     let mods_raw = hot_amounts[2];
     let waiting = data.state == State::Installing;
+    let mod_r = MOD_R * ver_scale;
     painter.circle_stroke(
         center,
-        MOD_R * scale,
+        mod_r * scale,
         Stroke::new(1.0, t::tint(t::hairline(), mods_fade)),
     );
     let colour_of = |dot: &ModDot| -> (Color32, bool) {
@@ -357,7 +392,7 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
             let to = from + count / total * TAU;
             if count > 0.0 {
                 painter.add(Shape::line(
-                    arc(center, MOD_R * scale, from + 0.02, to - 0.02),
+                    arc(center, mod_r * scale, from + 0.02, to - 0.02),
                     Stroke::new((3.0 + mods_raw * 2.0) * scale, t::tint(color, mods_fade)),
                 ));
             }
@@ -371,7 +406,7 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
             let delay = index as f32 / count * 0.35;
             let local = ((mods_raw - delay) / 0.65).clamp(0.0, 1.0);
             let back = local + (local * std::f32::consts::PI).sin() * 0.25;
-            let pos = at(center, angle, (MOD_R + back * 8.0) * scale);
+            let pos = at(center, angle, (mod_r + back * 8.0) * scale);
             let (color, filled) = colour_of(dot);
             let radius = if dot.update && !waiting { 6.0 } else { 4.5 } * scale;
             let color = t::tint(color, mods_fade);
@@ -428,8 +463,8 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
         &ctx,
         id.with("core"),
         if hot == Some(Layer::Core) { 17.0 } else { 12.0 },
-        420.0,
-        20.0,
+        320.0,
+        31.0,
     );
     let core_fade = visibility(Layer::Core);
     painter.circle_filled(
@@ -448,11 +483,7 @@ pub fn show(ui: &mut egui::Ui, rect: egui::Rect, data: &Data) -> Option<Layer> {
         t::tint(state_color, core_fade),
     );
 
-    let tip_alpha = if motion::reduced() {
-        f32::from(hot.is_some())
-    } else {
-        ctx.animate_bool_with_time(id.with("tip_vis"), hot.is_some(), 0.14)
-    };
+    let tip_alpha = motion::animate_eased(&ctx, id.with("tip_vis"), hot.is_some(), 0.14);
     if let Some(layer) = hot {
         ctx.data_mut(|d| d.insert_temp(id.with("last_tip_layer"), layer));
     }
@@ -560,6 +591,7 @@ mod tests {
 
     fn data(state: State) -> Data {
         Data {
+            version_key: 1,
             state,
             fraction: 1.0,
             missing: 12,

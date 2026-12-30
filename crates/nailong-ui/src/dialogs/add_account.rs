@@ -162,8 +162,13 @@ impl App {
             return;
         }
         let account = Account::offline(&name);
-        self.accounts.add(account);
-        self.save_accounts();
+        match nailong_core::accounts::Accounts::update_locked(&self.root, |fresh| {
+            fresh.add(account);
+            fresh.clone()
+        }) {
+            Ok(updated) => self.accounts = updated,
+            Err(e) => self.error = Some(format!("账户没能保存：{e}")),
+        }
         self.login.add = None;
         self.notice = Some(format!("已添加 {name}"));
     }
@@ -199,6 +204,7 @@ impl App {
         let modal_id = egui::Id::unique("add_account");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(modal_frame())
             .show(ctx, |ui| {
@@ -308,6 +314,7 @@ impl App {
                                 .desired_width(field_width - 20.0)
                                 .frame(field_frame()),
                         );
+                        paint_input_focus_ring(ui, &response, motion::R);
                         if response.lost_focus()
                             || ctx.input(|i| i.key_pressed(egui::Key::Enter))
                                 && response.has_focus()
@@ -404,7 +411,7 @@ impl App {
                                 .color(t::sub()),
                         );
                         ui.add_space(4.0);
-                        ui.add_enabled(
+                        let login_resp = ui.add_enabled(
                             !relogin,
                             egui::TextEdit::singleline(&mut form.login)
                                 .hint_text(if non_email {
@@ -415,6 +422,7 @@ impl App {
                                 .desired_width(field_width - 20.0)
                                 .frame(field_frame()),
                         );
+                        paint_input_focus_ring(ui, &login_resp, motion::R);
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("密码").size(13.0).color(t::sub()));
                         ui.add_space(4.0);
@@ -424,6 +432,7 @@ impl App {
                                 .desired_width(field_width - 20.0)
                                 .frame(field_frame()),
                         );
+                        paint_input_focus_ring(ui, &password, motion::R);
                         if relogin
                             && !password.has_focus()
                             && form.password.is_empty()
@@ -470,6 +479,7 @@ impl App {
                                 .desired_width(field_width - 20.0)
                                 .frame(field_frame()),
                         );
+                        paint_input_focus_ring(ui, &response, motion::R);
                         if response.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                             submit_offline = true;
                         }

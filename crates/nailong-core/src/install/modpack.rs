@@ -217,6 +217,8 @@ pub struct Peek {
     pub format: &'static str,
 }
 
+static IMPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn import_pack(
     root: &Root,
     archive: &Path,
@@ -226,19 +228,71 @@ pub fn import_pack(
     cancel::check()?;
     root.ensure()?;
     let info = peek(archive)?;
-    let id = versions::unique_name(root, &versions::safe_name(&info.name));
-    // 版本 JSON 在最后才写，没装完的不会出现在版本列表里。
-    let dir = root.version_dir(&id);
-    std::fs::create_dir_all(&dir).map_err(|e| crate::error::io(&dir, e))?;
-    let result = stage(root, archive, &dir, mirror, sink).and_then(|staged| {
-        (sink)(Progress::stage("记录整合包文件"));
-        crate::packlock::record(&dir, &staged, archive)?;
-        finish_instance(root, &id, &staged, archive, sink)
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&dir);
+    let base = versions::safe_name(&info.name);
+    let mut tried = std::collections::BTreeSet::new();
+    for seq in 0..8 {
+        let id = if seq == 0 {
+            versions::unique_name(root, &base)
+        } else {
+            let mut picked = None;
+            for offset in 0..64 {
+                let raw = versions::suffixed_name(&base, seq + 1 + offset);
+                let next = versions::unique_name(root, &raw);
+                if !tried.contains(&next) {
+                    picked = Some(next);
+                    break;
+                }
+            }
+            let Some(candidate) = picked else {
+                return Err(Error::Install(
+                    "未能生成可用的整合包版本名，请稍后重试".into(),
+                ));
+            };
+            candidate
+        };
+        tried.insert(id.clone());
+        let dir = root.version_dir(&id);
+        let Some(_row_lease) = crate::launch::acquire_row_write_leases(root, &id, &dir)? else {
+            continue;
+        };
+        if versions::name_taken(root, &id) {
+            continue;
+        }
+        // 先解压进操作唯一 staging 目录，避免双启动器并发导入踩同一个文件夹或误删对方数据。
+        let seq = IMPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = root
+            .versions()
+            .join(format!(".{id}.part-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&part).map_err(|e| crate::error::io(&part, e))?;
+        let staged = match stage(root, archive, &part, mirror, sink).and_then(|staged| {
+            (sink)(Progress::stage("记录整合包文件"));
+            crate::packlock::record(&part, &staged, archive)?;
+            Ok(staged)
+        }) {
+            Ok(staged) => staged,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&part);
+                return Err(e);
+            }
+        };
+        if versions::name_taken(root, &id) {
+            let _ = std::fs::remove_dir_all(&part);
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&part, &dir) {
+            let _ = std::fs::remove_dir_all(&part);
+            return Err(crate::error::io(&part, e));
+        }
+        let result = finish_instance(root, &id, &staged, archive, sink);
+        if result.is_err() {
+            // 此刻仍独占持有 `dir` 的排他写锁，清理自身刚改名过去的失败目录绝不误删其他导入。
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        return result;
     }
-    result
+    Err(Error::Install(
+        "未能申请到可用的整合包目录写锁，请稍后重试".into(),
+    ))
 }
 
 pub fn peek(archive: &Path) -> Result<Peek> {
@@ -953,7 +1007,7 @@ fn finish_instance(
             version: staged.version.clone(),
         }),
     };
-    versions::create(root, id, &staged.profile, meta)?;
+    versions::create_locked(root, id, &staged.profile, meta)?;
     (sink)(Progress {
         stage: "安装完成".into(),
         files_done: 1,

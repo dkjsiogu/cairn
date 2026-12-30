@@ -943,7 +943,7 @@ pub struct Options {
     pub snapshot_worlds: bool,
 }
 
-/// 原地升级。先下好要换的 Mod、给世界做快照、留恢复点，出错自动退回。
+/// 原地升级。先在核心内部强制获取目标目录排他写锁，再检查占用、下替换 Mod、做快照、留恢复点，出错自动退回。
 pub fn apply(
     root: &Root,
     plan: Plan,
@@ -964,6 +964,8 @@ fn apply_in_place(
     sink: &Sink,
 ) -> Result<Report> {
     let game = &plan.game_dir;
+    let _row_lease = crate::launch::acquire_row_write_leases(root, &plan.id, game)?
+        .ok_or_else(|| Error::Plain("这个版本正在运行或修改中，完成后再升级".into()))?;
     let open = crate::saves::worlds(game)
         .unwrap_or_default()
         .iter()
@@ -1219,7 +1221,7 @@ fn finish(root: &Root, plan: &Plan, id: &str, game: &Path) -> Result<()> {
             version: staged.version.clone(),
         }),
     };
-    versions::create(root, id, &staged.profile, meta)?;
+    versions::create_locked(root, id, &staged.profile, meta)?;
     if game != plan.staging {
         for file in &plan.new_lock.files {
             if let (Some(from), Some(_)) = (
@@ -1277,6 +1279,7 @@ fn left_behind(relative: &str, old_id: &str) -> bool {
 }
 
 /// 新包装成一个新版本，再把存档、设置、你加的 Mod 带过去。原来的版本一点不动。
+/// 核心内部按最多 8 次重试选定目标名并强制获取目标目录严格排他写锁，绝不覆盖已存在或运行中的目录。
 pub fn apply_beside(
     root: &Root,
     plan: Plan,
@@ -1286,11 +1289,53 @@ pub fn apply_beside(
 ) -> Result<Report> {
     let result = (|| -> Result<Report> {
         download_replacements(root, &plan, mirror, sink)?;
-        let new_id = versions::unique_name(root, &versions::safe_name(name));
-        let target = root.version_dir(&new_id);
+        let base = versions::safe_name(name);
+        let mut tried = BTreeSet::new();
+        let (new_id, target, _row_lease) = 'pick: {
+            for seq in 0..8 {
+                let candidate = if seq == 0 {
+                    versions::unique_name(root, &base)
+                } else {
+                    let mut picked = None;
+                    for offset in 0..64 {
+                        let raw = versions::suffixed_name(&base, seq + 1 + offset);
+                        let next = versions::unique_name(root, &raw);
+                        if !tried.contains(&next) {
+                            picked = Some(next);
+                            break;
+                        }
+                    }
+                    let Some(candidate) = picked else {
+                        return Err(Error::Plain(
+                            "未能生成可用的新版本名，请换一个更短的名字".into(),
+                        ));
+                    };
+                    candidate
+                };
+                tried.insert(candidate.clone());
+                let dir = root.version_dir(&candidate);
+                let Some(lease) = crate::launch::acquire_row_write_leases(root, &candidate, &dir)?
+                else {
+                    continue;
+                };
+                if versions::name_taken(root, &candidate) {
+                    continue;
+                }
+                break 'pick (candidate, dir, lease);
+            }
+            return Err(Error::Plain(
+                "未能申请到可用的新版本目录写锁，请稍后重试".into(),
+            ));
+        };
         (sink)(Progress::stage("装成新版本"));
         if std::fs::rename(&plan.staging, &target).is_err() {
-            copy_tree(&plan.staging, &target)?;
+            if versions::name_taken(root, &new_id) {
+                return Err(Error::Plain(format!("已经有叫「{new_id}」的版本了")));
+            }
+            if let Err(e) = copy_tree(&plan.staging, &target) {
+                let _ = std::fs::remove_dir_all(&target);
+                return Err(e);
+            }
         }
         match change_beside(root, &plan, &new_id, &target, sink) {
             Ok(mut report) => {

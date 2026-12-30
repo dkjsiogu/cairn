@@ -12,11 +12,12 @@ use crate::error::{Error, Result};
 use crate::paths::Root;
 use chrono::{DateTime, Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime};
 
 /// 一张截图知道的事。全部可选：不知道就是 None。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,9 @@ pub struct Meta {
     /// 怎么知道的：`live`（截图时记下）、`log`（从日志推断）、`manual`（玩家指定）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// 产生该截图的运行会话 ID；旧数据或日志推断时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<u64>,
 }
 
 impl Meta {
@@ -59,6 +63,9 @@ impl Meta {
         fill(&mut self.player_uuid, &other.player_uuid);
         fill(&mut self.account, &other.account);
         fill(&mut self.source, &other.source);
+        if self.session_id.is_none() {
+            self.session_id = other.session_id;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -75,6 +82,10 @@ pub struct Tag {
     pub account: String,
     /// 写进图片本身；false 时只记在 `shots.json`。
     pub embed: bool,
+    /// 运行会话 ID（多开归属用）。
+    pub session_id: Option<u64>,
+    /// QuickPlay 等已知的目标世界文件夹名。
+    pub world_hint: Option<String>,
 }
 
 // ---------------------------------------------------------------- PNG 文字块
@@ -242,6 +253,9 @@ struct Context {
     level: Option<String>,
     singleplayer: bool,
     player: Option<String>,
+    /// 初始 QuickPlay 世界提示：仅对首个单人世界有效，切换世界或进入多人服后立即清除。
+    world_hint: Option<String>,
+    worlds_entered: u32,
 }
 
 impl Context {
@@ -259,14 +273,20 @@ impl Context {
                 });
                 self.singleplayer = false;
                 self.level = None;
+                self.world_hint = None;
             }
         } else if line.contains("Starting integrated minecraft server") {
+            if self.worlds_entered > 0 {
+                self.world_hint = None;
+            }
+            self.worlds_entered = self.worlds_entered.saturating_add(1);
             self.singleplayer = true;
             self.server = None;
             self.level = None;
         } else if let Some(name) = level_name(line) {
             if self.singleplayer && self.level.is_none() {
                 self.level = Some(name);
+                self.world_hint = None;
             }
         } else if let Some(rest) = after(line, "Setting user: ") {
             let name = rest.trim();
@@ -319,9 +339,10 @@ fn folder_for_level(game_dir: &Path, level: &str) -> String {
     }
 }
 
-/// 现在开着的单人世界：`session.lock` 在世界打开时写入，取这局游戏开始后最新的那个。
+/// 现在开着的单人世界：`session.lock` 在世界打开时写入。
+/// 仅当自 `since` 以来只有唯一一个候选世界被修改时才返回它，多个候选时不瞎猜。
 fn open_world(game_dir: &Path, since: SystemTime) -> Option<String> {
-    std::fs::read_dir(game_dir.join("saves"))
+    let matches: Vec<String> = std::fs::read_dir(game_dir.join("saves"))
         .ok()?
         .flatten()
         .filter_map(|entry| {
@@ -332,30 +353,147 @@ fn open_world(game_dir: &Path, since: SystemTime) -> Option<String> {
                 .ok()?
                 .modified()
                 .ok()?;
-            (modified >= since).then(|| (modified, entry.file_name().into_string().ok()))
+            (modified >= since).then(|| entry.file_name().into_string().ok())?
         })
-        .max_by_key(|(modified, _)| *modified)
-        .and_then(|(_, name)| name)
+        .collect();
+    match matches.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+struct ShotJob {
+    name: String,
+    root: Root,
+    path: PathBuf,
+    meta: Meta,
+    embed: bool,
+}
+
+const MAX_OVERFLOW_JOBS: usize = 256;
+
+fn process_shot_job(job: ShotJob, stop_flag: &AtomicBool) {
+    let mut wrote_embedded = false;
+    for attempt in 0..10 {
+        if job.embed && write_meta(&job.path, &job.meta).is_ok() {
+            wrote_embedded = true;
+            break;
+        }
+        if !job.embed && job.path.is_file() {
+            break;
+        }
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150 * (attempt + 1)));
+    }
+    if !wrote_embedded {
+        remember(&job.root, &job.path, &job.meta);
+    }
+}
+
+fn drain_overflow(overflow: &Arc<Mutex<VecDeque<ShotJob>>>, stop_flag: &AtomicBool) {
+    loop {
+        let next = overflow.lock().ok().and_then(|mut q| q.pop_front());
+        let Some(job) = next else {
+            break;
+        };
+        process_shot_job(job, stop_flag);
+    }
 }
 
 /// 跟着游戏输出走：看到保存截图的那行，就把时间地点人物记到那张图上。
+/// 每个 `Watcher` 独占一个有界后台工作线程（容量 64）+ 非阻塞内存溢流队列（上限 256），
+/// 绝不在读 stdout/stderr 的 pump 线程上阻塞文件锁，Drop 时排空退出。
 pub struct Watcher {
-    game_dir: PathBuf,
     root: Root,
+    game_dir: PathBuf,
     tag: Tag,
     started: SystemTime,
     context: Mutex<Context>,
+    seen: Arc<Mutex<HashSet<String>>>,
+    overflow: Arc<Mutex<VecDeque<ShotJob>>>,
+    stop: Arc<AtomicBool>,
+    tx: Mutex<Option<mpsc::SyncSender<ShotJob>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Watcher {
     pub fn new(root: &Root, game_dir: &Path, tag: Tag) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let overflow = Arc::new(Mutex::new(VecDeque::new()));
+        let overflow_bg = overflow.clone();
+        let (tx, rx) = mpsc::sync_channel::<ShotJob>(64);
+        let worker = std::thread::spawn(move || {
+            loop {
+                drain_overflow(&overflow_bg, &stop_flag);
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(job) => process_shot_job(job, &stop_flag),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        drain_overflow(&overflow_bg, &stop_flag);
+                        break;
+                    }
+                }
+            }
+        });
+        let init_context = Context {
+            world_hint: tag.world_hint.clone().filter(|h| !h.trim().is_empty()),
+            ..Context::default()
+        };
         Self {
-            game_dir: game_dir.to_path_buf(),
             root: root.clone(),
+            game_dir: game_dir.to_path_buf(),
             tag,
             // 往前留一点余量：世界可能在启动器记下时间之前一瞬间打开。
-            started: SystemTime::now() - std::time::Duration::from_secs(5),
-            context: Mutex::new(Context::default()),
+            started: SystemTime::now() - Duration::from_secs(5),
+            context: Mutex::new(init_context),
+            seen,
+            overflow,
+            stop,
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    /// 决定单人截图所属世界：`context.level` → 当前有效 `context.world_hint` → 唯一被修改的 `session.lock`。
+    fn resolve_world(&self, context: &Context) -> Option<String> {
+        if context.server.is_some() {
+            return None;
+        }
+        if let Some(level) = context.level.as_deref() {
+            return Some(folder_for_level(&self.game_dir, level));
+        }
+        if let Some(hint) = context.world_hint.as_deref()
+            && !hint.trim().is_empty()
+        {
+            return Some(hint.to_string());
+        }
+        if context.singleplayer {
+            return open_world(&self.game_dir, self.started);
+        }
+        None
+    }
+
+    fn enqueue_overflow(&self, job: ShotJob) {
+        let evicted = if let Ok(mut q) = self.overflow.lock() {
+            let evicted = if q.len() >= MAX_OVERFLOW_JOBS {
+                q.pop_front()
+            } else {
+                None
+            };
+            q.push_back(job);
+            evicted
+        } else {
+            return;
+        };
+        if let Some(old) = evicted {
+            tracing::warn!(shot = %old.name, "截图元数据溢流队列已满，丢弃最旧条目");
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.remove(&old.name);
+            }
         }
     }
 
@@ -369,16 +507,15 @@ impl Watcher {
         let Some((name, context)) = saved else {
             return;
         };
-        let world = if context.singleplayer {
-            open_world(&self.game_dir, self.started).or_else(|| {
-                context
-                    .level
-                    .as_deref()
-                    .map(|l| folder_for_level(&self.game_dir, l))
-            })
+        // 单次锁内原子判断并认领 seen，消灭 stdout/stderr 双 pump 并发重复调度。
+        if let Ok(mut seen) = self.seen.lock() {
+            if !seen.insert(name.clone()) {
+                return;
+            }
         } else {
-            None
-        };
+            return;
+        }
+        let world = self.resolve_world(&context);
         let meta = Meta {
             version: Some(self.tag.version.clone()),
             world,
@@ -387,23 +524,47 @@ impl Watcher {
             player_uuid: Some(self.tag.player_uuid.clone()),
             account: Some(self.tag.account.clone()),
             source: Some("live".into()),
+            session_id: self.tag.session_id,
         };
         let path = self.game_dir.join("screenshots").join(&name);
-        let root = self.root.clone();
-        let embed = self.tag.embed;
-        // 游戏写完文件才发这条消息，但还是留点余地，也别卡住读日志的线程。
-        std::thread::spawn(move || {
-            for attempt in 0..10 {
-                if embed && write_meta(&path, &meta).is_ok() {
-                    return;
-                }
-                if !embed && path.is_file() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
-            }
-            remember(&root, &path, &meta);
-        });
+        let job = ShotJob {
+            name,
+            root: self.root_for_job(),
+            path,
+            meta,
+            embed: self.tag.embed,
+        };
+        // 绝不在 pump 线程上同步阻塞写 shots.json：通道满时压入非阻塞内存 overflow 交由后台 worker 排空。
+        let send_res = if let Ok(guard) = self.tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            tx.try_send(job)
+        } else {
+            self.enqueue_overflow(job);
+            return;
+        };
+        if let Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) = send_res
+        {
+            self.enqueue_overflow(job);
+        }
+    }
+
+    fn root_for_job(&self) -> Root {
+        self.root.clone()
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(handle) = worker.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -419,10 +580,42 @@ struct Index {
     logs: BTreeMap<String, u64>,
 }
 
-static INDEX_LOCK: Mutex<()> = Mutex::new(());
-
 fn index_path(root: &Root) -> PathBuf {
     root.dir().join("shots.json")
+}
+
+fn lock_path(root: &Root) -> PathBuf {
+    root.dir().join("shots.lock")
+}
+
+fn source_rank(source: Option<&str>) -> u8 {
+    match source {
+        Some("manual") => 3,
+        Some("live") => 2,
+        Some("log") => 1,
+        _ => 0,
+    }
+}
+
+fn merge_meta(embedded: Meta, indexed: &Meta) -> Meta {
+    if source_rank(indexed.source.as_deref()) > source_rank(embedded.source.as_deref()) {
+        let mut out = indexed.clone();
+        out.fill_from(&embedded);
+        out
+    } else {
+        let mut out = embedded;
+        out.fill_from(indexed);
+        out
+    }
+}
+
+fn merge_shot(shots: &mut BTreeMap<String, Meta>, shot_key: String, meta: Meta) {
+    if let Some(existing) = shots.get(&shot_key)
+        && source_rank(meta.source.as_deref()) < source_rank(existing.source.as_deref())
+    {
+        return;
+    }
+    shots.insert(shot_key, meta);
 }
 
 fn load_index(root: &Root) -> Index {
@@ -442,14 +635,15 @@ fn key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 记到 `shots.json`。已经有实时或手动记下的就不让推断的覆盖。
+/// 记到 `shots.json`：加 `shots.lock` reload → 按 `manual > live > log` 优先级合并 → 原子写回。
 fn remember(root: &Root, path: &Path, meta: &Meta) {
-    let Ok(_guard) = INDEX_LOCK.lock() else {
-        return;
-    };
-    let mut index = load_index(root);
-    index.shots.insert(key(path), meta.clone());
-    save_index(root, &index);
+    let shot_key = key(path);
+    let _ = crate::lock::with_file_lock(&lock_path(root), || {
+        let mut index = load_index(root);
+        merge_shot(&mut index.shots, shot_key, meta.clone());
+        save_index(root, &index);
+        Ok(())
+    });
 }
 
 /// 翻一个游戏目录的日志，推断以前那些截图的地点和人物。读过的日志不再读。
@@ -511,9 +705,10 @@ fn infer_from_logs(game_dir: &Path, index: &mut Index) -> bool {
                 player_uuid: None,
                 account: None,
                 source: Some("log".into()),
+                session_id: None,
             };
             if meta.world.is_some() || meta.server.is_some() || meta.player.is_some() {
-                index.shots.insert(shot, meta);
+                merge_shot(&mut index.shots, shot, meta);
             }
         }
         index.logs.insert(log_key, size);
@@ -561,19 +756,29 @@ pub struct Shot {
 
 /// 列出这些游戏目录里的全部截图，最新的在前。先翻一遍还没读过的日志。
 pub fn scan(root: &Root, game_dirs: &[PathBuf]) -> Vec<Shot> {
-    let index = {
-        let Ok(_guard) = INDEX_LOCK.lock() else {
-            return Vec::new();
-        };
-        let mut index = load_index(root);
-        let mut changed = false;
-        for dir in game_dirs {
-            changed |= infer_from_logs(dir, &mut index);
-        }
-        if changed {
-            save_index(root, &index);
-        }
-        index
+    let mut delta = Index {
+        shots: BTreeMap::new(),
+        logs: load_index(root).logs,
+    };
+    let mut changed = false;
+    for dir in game_dirs {
+        changed |= infer_from_logs(dir, &mut delta);
+    }
+    let index = if changed {
+        crate::lock::with_file_lock(&lock_path(root), || {
+            let mut merged = load_index(root);
+            for (shot_key, meta) in delta.shots {
+                merge_shot(&mut merged.shots, shot_key, meta);
+            }
+            for (log_key, size) in delta.logs {
+                merged.logs.insert(log_key, size);
+            }
+            save_index(root, &merged);
+            Ok(merged)
+        })
+        .unwrap_or_else(|_| load_index(root))
+    } else {
+        load_index(root)
     };
     let mut out = Vec::new();
     for dir in game_dirs {
@@ -595,10 +800,11 @@ pub fn scan(root: &Root, game_dirs: &[PathBuf]) -> Vec<Shot> {
             let time = time_from_name(&name)
                 .or_else(|| metadata.modified().ok().map(local))
                 .unwrap_or_default();
-            let mut meta = read_meta(&path).unwrap_or_default();
-            if let Some(known) = index.shots.get(&key(&path)) {
-                meta.fill_from(known);
-            }
+            let embedded = read_meta(&path).unwrap_or_default();
+            let meta = match index.shots.get(&key(&path)) {
+                Some(known) => merge_meta(embedded, known),
+                None => embedded,
+            };
             out.push(Shot {
                 path,
                 game_dir: dir.clone(),
@@ -625,11 +831,16 @@ pub fn assign(root: &Root, path: &Path, meta: &Meta, embed: bool) -> Result<()> 
 
 // ---------------------------------------------------------------- 服务器名
 
-/// `servers.dat` 里的服务器名：地址 → 玩家起的名字（例如 `mc.hypixel.net` → `Hypixel`）。
-pub fn server_names(game_dir: &Path) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+/// `servers.dat` 中保存的服务器条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedServer {
+    pub name: String,
+    pub address: String,
+}
+
+fn read_server_compounds(game_dir: &Path) -> Vec<HashMap<String, String>> {
     let Ok(bytes) = std::fs::read(game_dir.join("servers.dat")) else {
-        return out;
+        return Vec::new();
     };
     let mut reader = Nbt {
         bytes: &bytes,
@@ -639,7 +850,35 @@ pub fn server_names(game_dir: &Path) -> HashMap<String, String> {
     if reader.u8() == Some(10) && reader.string().is_some() {
         reader.compound(&mut compounds, 0);
     }
-    for fields in compounds {
+    compounds
+}
+
+/// 列出 `servers.dat` 里保存的服务器（保留顺序并按地址去重）。
+pub fn saved_servers(game_dir: &Path) -> Vec<SavedServer> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for fields in read_server_compounds(game_dir) {
+        let Some(raw_ip) = fields.get("ip") else {
+            continue;
+        };
+        let address = raw_ip.trim().trim_end_matches(":25565").to_string();
+        if address.is_empty() || !seen.insert(address.clone()) {
+            continue;
+        }
+        let name = fields
+            .get("name")
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| address.clone());
+        out.push(SavedServer { name, address });
+    }
+    out
+}
+
+/// `servers.dat` 里的服务器名：地址 → 玩家起的名字（例如 `mc.hypixel.net` → `Hypixel`）。
+pub fn server_names(game_dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for fields in read_server_compounds(game_dir) {
         if let (Some(ip), Some(name)) = (fields.get("ip"), fields.get("name")) {
             let ip = ip.trim().trim_end_matches(":25565").to_string();
             if !ip.is_empty() && !name.trim().is_empty() {
@@ -918,6 +1157,8 @@ mod tests {
             player_uuid: "abc".into(),
             account: "正版".into(),
             embed: true,
+            session_id: Some(7),
+            world_hint: None,
         };
         let watcher = Watcher::new(&root, &game_dir, tag.clone());
         std::fs::create_dir_all(game_dir.join("saves/新世界")).unwrap();
@@ -946,6 +1187,7 @@ mod tests {
         assert_eq!(a.player.as_deref(), Some("Steve"));
         assert_eq!(a.version.as_deref(), Some("Fabric 1.21.1"));
         assert_eq!(a.source.as_deref(), Some("live"));
+        assert_eq!(a.session_id, Some(7));
         let b = wait(&second);
         assert_eq!(b.world, None);
         assert_eq!(b.server.as_deref(), Some("mc.hypixel.net"));
@@ -1046,5 +1288,264 @@ mod tests {
             Some("Hypixel")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_servers_dedups_and_preserves_order() {
+        let mut b = vec![10, 0, 0];
+        b.extend_from_slice(&[9, 0, 7]);
+        b.extend_from_slice(b"servers");
+        b.push(10);
+        b.extend_from_slice(&3i32.to_be_bytes());
+        let string = |b: &mut Vec<u8>, name: &str, value: &str| {
+            b.push(8);
+            b.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            b.extend_from_slice(value.as_bytes());
+        };
+        string(&mut b, "ip", "play.one.net:25565");
+        string(&mut b, "name", "One");
+        b.push(0);
+        string(&mut b, "ip", "play.one.net");
+        string(&mut b, "name", "Duplicate");
+        b.push(0);
+        string(&mut b, "ip", "play.two.net:25570");
+        string(&mut b, "name", "");
+        b.push(0);
+        b.push(0);
+        let dir = temp_dir("saved-servers");
+        std::fs::write(dir.join("servers.dat"), &b).unwrap();
+        assert_eq!(
+            saved_servers(&dir),
+            vec![
+                SavedServer {
+                    name: "One".into(),
+                    address: "play.one.net".into(),
+                },
+                SavedServer {
+                    name: "play.two.net:25570".into(),
+                    address: "play.two.net:25570".into(),
+                },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn watcher_world_priority_and_lock_merge_order() {
+        let root_dir = temp_dir("priority");
+        let root = Root::new(&root_dir);
+        let game_dir = root_dir.join("versions/a");
+        std::fs::create_dir_all(game_dir.join("screenshots")).unwrap();
+        std::fs::create_dir_all(game_dir.join("saves/w1")).unwrap();
+        std::fs::create_dir_all(game_dir.join("saves/w2")).unwrap();
+        std::fs::write(game_dir.join("saves/w1/level.dat"), b"x").unwrap();
+        std::fs::write(game_dir.join("saves/w1/session.lock"), b"x").unwrap();
+        std::fs::write(game_dir.join("saves/w2/session.lock"), b"x").unwrap();
+
+        let base_tag = Tag {
+            version: "1.21.1".into(),
+            player: "Alex".into(),
+            player_uuid: "u".into(),
+            account: "离线".into(),
+            embed: false,
+            session_id: Some(11),
+            world_hint: Some("hint_world".into()),
+        };
+        // 1) context.level 优先于 world_hint 和多个 session.lock。
+        let w = Watcher::new(&root, &game_dir, base_tag.clone());
+        w.line("[Server thread/INFO]: Starting integrated minecraft server version 1.21.1");
+        w.line(
+            "[Server thread/INFO]: Saving chunks for level 'ServerLevel[w1]'/minecraft:overworld",
+        );
+        w.line("[Render thread/INFO]: [CHAT] Saved screenshot as 2026-11-08_10.00.00.png");
+        drop(w);
+        // 2) 没有 context.level 时，world_hint 优先于多个 session.lock。
+        let w = Watcher::new(&root, &game_dir, base_tag.clone());
+        w.line("[Server thread/INFO]: Starting integrated minecraft server version 1.21.1");
+        w.line("[Render thread/INFO]: [CHAT] Saved screenshot as 2026-11-08_10.01.00.png");
+        drop(w);
+        // 3) 两者都缺失且存在多个被修改的 session.lock 时不瞎猜（None）。
+        let w = Watcher::new(
+            &root,
+            &game_dir,
+            Tag {
+                world_hint: None,
+                ..base_tag
+            },
+        );
+        w.line("[Server thread/INFO]: Starting integrated minecraft server version 1.21.1");
+        w.line("[Render thread/INFO]: [CHAT] Saved screenshot as 2026-11-08_10.02.00.png");
+        drop(w);
+
+        let shots = load_index(&root).shots;
+        let p1 = game_dir.join("screenshots/2026-11-08_10.00.00.png");
+        let p2 = game_dir.join("screenshots/2026-11-08_10.01.00.png");
+        let p3 = game_dir.join("screenshots/2026-11-08_10.02.00.png");
+        assert_eq!(shots[&key(&p1)].world.as_deref(), Some("w1"));
+        assert_eq!(shots[&key(&p2)].world.as_deref(), Some("hint_world"));
+        assert_eq!(shots[&key(&p3)].world, None);
+
+        // 合并优先级：manual > live > log。
+        remember(
+            &root,
+            &p1,
+            &Meta {
+                world: Some("from_log".into()),
+                source: Some("log".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            load_index(&root).shots[&key(&p1)].world.as_deref(),
+            Some("w1")
+        );
+        remember(
+            &root,
+            &p1,
+            &Meta {
+                world: Some("from_manual".into()),
+                source: Some("manual".into()),
+                ..Default::default()
+            },
+        );
+        remember(
+            &root,
+            &p1,
+            &Meta {
+                world: Some("from_live".into()),
+                source: Some("live".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            load_index(&root).shots[&key(&p1)].world.as_deref(),
+            Some("from_manual")
+        );
+
+        // 退出首个 QuickPlay 世界并进入第二个单人世界后，过期 world_hint 必须失效。
+        let w_switch = Watcher::new(
+            &root,
+            &game_dir,
+            Tag {
+                version: "1.21.1".into(),
+                player: "Alex".into(),
+                player_uuid: "u".into(),
+                account: "离线".into(),
+                embed: false,
+                session_id: Some(12),
+                world_hint: Some("first_world".into()),
+            },
+        );
+        w_switch.line("[Server thread/INFO]: Starting integrated minecraft server version 1.21.1");
+        w_switch.line("[Render thread/INFO]: [CHAT] Saved screenshot as 2026-11-08_10.03.00.png");
+        w_switch.line("[Server thread/INFO]: Starting integrated minecraft server version 1.21.1");
+        w_switch.line("[Render thread/INFO]: [CHAT] Saved screenshot as 2026-11-08_10.04.00.png");
+        drop(w_switch);
+        let p4 = game_dir.join("screenshots/2026-11-08_10.03.00.png");
+        let p5 = game_dir.join("screenshots/2026-11-08_10.04.00.png");
+        assert_eq!(
+            load_index(&root).shots[&key(&p4)].world.as_deref(),
+            Some("first_world")
+        );
+        assert_eq!(load_index(&root).shots[&key(&p5)].world, None);
+
+        // scan 合并嵌入 PNG (live) 与 shots.json (manual) 时，manual 优先。
+        let png_path = game_dir.join("screenshots/2026-11-08_10.05.00.png");
+        std::fs::write(&png_path, tiny_png()).unwrap();
+        write_meta(
+            &png_path,
+            &Meta {
+                world: Some("embed_live".into()),
+                player: Some("Steve".into()),
+                source: Some("live".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assign(
+            &root,
+            &png_path,
+            &Meta {
+                world: Some("index_manual".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let scanned = scan(&root, std::slice::from_ref(&game_dir));
+        let item = scanned.iter().find(|s| s.path == png_path).unwrap();
+        assert_eq!(item.meta.world.as_deref(), Some("index_manual"));
+        assert_eq!(item.meta.player.as_deref(), Some("Steve"));
+        assert_eq!(item.meta.source.as_deref(), Some("manual"));
+
+        // 队列满时绝不阻塞 pump 线程写盘：先非阻塞入 overflow 内存缓冲，由后台 worker 异步排空落盘。
+        let (full_tx, _full_rx) = mpsc::sync_channel::<ShotJob>(0);
+        let overflow = Arc::new(Mutex::new(VecDeque::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let w_full = Watcher {
+            root: root.clone(),
+            game_dir: game_dir.clone(),
+            tag: Tag {
+                version: "1.21.1".into(),
+                player: "Alex".into(),
+                player_uuid: "u".into(),
+                account: "离线".into(),
+                embed: true,
+                session_id: Some(99),
+                world_hint: Some("queued_world".into()),
+            },
+            started: SystemTime::now(),
+            context: Mutex::new(Context {
+                world_hint: Some("queued_world".into()),
+                singleplayer: true,
+                ..Context::default()
+            }),
+            seen: Arc::new(Mutex::new(HashSet::new())),
+            overflow: overflow.clone(),
+            stop: stop.clone(),
+            tx: Mutex::new(Some(full_tx)),
+            worker: Mutex::new(None),
+        };
+        w_full.line("[Render thread/INFO]: [CHAT] Saved screenshot as 2026-11-08_10.06.00.png");
+        // pump 返回时仅入 overflow（零同步磁盘锁），由 worker 排空。
+        assert_eq!(overflow.lock().unwrap().len(), 1);
+        stop.store(true, Ordering::Release);
+        drain_overflow(&overflow, &stop);
+        let p_full = game_dir.join("screenshots/2026-11-08_10.06.00.png");
+        assert_eq!(
+            load_index(&root).shots[&key(&p_full)].world.as_deref(),
+            Some("queued_world")
+        );
+        drop(w_full);
+
+        // 并发写入不同截图不丢记录。
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let root = root.clone();
+                let path = game_dir.join(format!("screenshots/c-{i}.png"));
+                scope.spawn(move || {
+                    remember(
+                        &root,
+                        &path,
+                        &Meta {
+                            world: Some(format!("world-{i}")),
+                            source: Some("live".into()),
+                            ..Default::default()
+                        },
+                    );
+                });
+            }
+        });
+        let idx = load_index(&root).shots;
+        for i in 0..8 {
+            let path = game_dir.join(format!("screenshots/c-{i}.png"));
+            assert_eq!(
+                idx[&key(&path)].world.as_deref(),
+                Some(format!("world-{i}").as_str())
+            );
+        }
+        let _ = std::fs::remove_dir_all(root_dir);
     }
 }

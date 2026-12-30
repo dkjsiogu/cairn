@@ -101,6 +101,21 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                    if let Some(bound_id) = cfg.account.as_deref()
+                        && let Some(acc) = self.accounts.get(bound_id)
+                    {
+                        if spec_segment(ui, "账户", &short_text(&acc.name, 14), true, false)
+                            .on_hover_text(format!(
+                                "此版本首选账户：{} · {}",
+                                acc.name,
+                                acc.kind_short()
+                            ))
+                            .clicked()
+                        {
+                            open = true;
+                        }
+                        spec_divider(ui);
+                    }
                     let (java, java_warn) = match (&planned, &cfg.java) {
                         (Some((_, java)), _) => (format!("{}", java.major), false),
                         (None, Some(_)) => ("不可用".to_string(), true),
@@ -219,6 +234,7 @@ impl App {
         let modal_id = egui::Id::unique("launch_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(elevated_modal_frame())
             .show(ctx, |ui| {
@@ -258,6 +274,43 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(width - 8.0);
+                        // 首选账户：跟随全局，或固定为指定账户。
+                        section(ui, "首选账户");
+                        let global_name = self
+                            .accounts
+                            .current()
+                            .map(|a| format!("跟随全局 · {}", a.name))
+                            .unwrap_or_else(|| format!("跟随全局 · {}", self.prefs.username));
+                        if java_row(
+                            ui,
+                            edit.draft.account.is_none(),
+                            &global_name,
+                            "跟随侧栏当前切换的账户",
+                            None,
+                        ) {
+                            edit.draft.account = None;
+                        }
+                        for acc in &self.accounts.list {
+                            let selected =
+                                edit.draft.account.as_deref() == Some(acc.id.as_str());
+                            let warn = acc.stale.then_some("登录已失效，启动前需重新登录");
+                            if java_row(ui, selected, &acc.name, &acc.kind_label(), warn) {
+                                edit.draft.account = Some(acc.id.clone());
+                            }
+                        }
+                        if let Some(bound_id) = &edit.draft.account
+                            && self.accounts.get(bound_id).is_none()
+                        {
+                            java_row(
+                                ui,
+                                true,
+                                "找不到这个账户",
+                                bound_id,
+                                Some("账户已移除，启动时会回退到全局账户"),
+                            );
+                        }
+                        ui.add_space(12.0);
+
                         // Java：自动，或者本机的任意一个，或者手动选。
                         section(ui, "Java");
                         let auto_label = match &auto_java {
@@ -642,12 +695,18 @@ impl App {
             edit.preview_key.clear();
             return;
         };
-        let settings = self.tuning_settings(&edit.draft);
+        let reserved_mb = self.reserved_memory_mb();
+        let settings = self.tuning_settings(&edit.draft, reserved_mb);
         let [width, height] = edit.draft.window();
-        let current = self.accounts.current();
+        let selected_acc = edit
+            .draft
+            .account
+            .as_deref()
+            .and_then(|id| self.accounts.get(id))
+            .or_else(|| self.accounts.current());
         let opts = LaunchOptions {
-            username: current.map_or_else(|| self.prefs.username.clone(), |a| a.name.clone()),
-            uuid: current.map(|a| a.uuid.clone()),
+            username: selected_acc.map_or_else(|| self.prefs.username.clone(), |a| a.name.clone()),
+            uuid: selected_acc.map(|a| a.uuid.clone()),
             memory_mb: settings.memory_mb,
             gc: settings.gc,
             jvm_args: settings.extra,
@@ -655,11 +714,21 @@ impl App {
             java: Some(java.path.clone()),
             width,
             height,
+            reserved_memory_mb: reserved_mb,
             ..Default::default()
         };
         let key = format!(
-            "{:?}|{:?}|{:?}|{:?}|{}|{}",
-            opts.memory_mb, opts.gc, opts.jvm_args, opts.java, width, height
+            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}",
+            opts.memory_mb,
+            opts.gc,
+            opts.jvm_args,
+            opts.java,
+            width,
+            height,
+            selected_acc.map_or("", |a| a.id.as_str()),
+            opts.username,
+            opts.uuid,
+            reserved_mb
         );
         if key == edit.preview_key {
             return;

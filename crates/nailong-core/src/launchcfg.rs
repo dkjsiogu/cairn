@@ -1,7 +1,7 @@
 //! 每个版本自己的启动参数：Java、内存、回收器、额外 JVM 参数、窗口大小。
 //! 没改的项跟随全局设置；全部跟随时不占文件里的位置。存在 `<数据目录>/launch-settings.json`。
 
-use crate::error::{Error, Result, io};
+use crate::error::{Error, Result};
 use crate::paths::Root;
 use crate::tuning::GcChoice;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,9 @@ pub struct VersionLaunch {
     /// 游戏窗口宽高；None 时用默认的 1280×720。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<[u32; 2]>,
+    /// 该版本默认使用的账户 ID；None 时跟随全局当前账户。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl VersionLaunch {
@@ -71,20 +74,23 @@ pub fn load_all(root: &Root) -> BTreeMap<String, VersionLaunch> {
         .unwrap_or_default()
 }
 
+fn lock_path(root: &Root) -> PathBuf {
+    root.dir().join("launch-settings.lock")
+}
+
 /// 保存一个版本的设置；全部跟随全局时从文件里删掉这一项。
 pub fn save(root: &Root, id: &str, settings: &VersionLaunch) -> Result<()> {
-    let mut all = load_all(root);
-    if settings.is_default() {
-        all.remove(id);
-    } else {
-        all.insert(id.to_string(), settings.clone());
-    }
-    let path = store_path(root);
-    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| Error::Launch(e.to_string()))?;
-    // 先写临时文件再改名：写到一半断电也不会留下半个 JSON。
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| io(&tmp, e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| io(&path, e))
+    crate::lock::with_file_lock(&lock_path(root), || {
+        let mut all = load_all(root);
+        if settings.is_default() {
+            all.remove(id);
+        } else {
+            all.insert(id.to_string(), settings.clone());
+        }
+        let path = store_path(root);
+        let bytes = serde_json::to_vec_pretty(&all).map_err(|e| Error::Launch(e.to_string()))?;
+        crate::paths::write_atomic(&path, &bytes)
+    })
 }
 
 #[cfg(test)]
@@ -106,6 +112,7 @@ mod tests {
             gc: Some(GcChoice::Zgc),
             jvm_args: None,
             window: Some([1920, 1080]),
+            account: None,
         };
         save(&root, "pack", &pack).unwrap();
         save(&root, "vanilla", &VersionLaunch::default()).unwrap();

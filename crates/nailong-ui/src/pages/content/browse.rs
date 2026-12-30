@@ -18,6 +18,7 @@ impl App {
         let query = self.content.query.trim().to_string();
         let kind = self.content.kind;
         self.content.loading = true;
+        self.content.browse_loading = false;
         self.content.searching = true;
         self.content.shelf = None;
         self.content.browse.clear();
@@ -294,7 +295,8 @@ impl App {
             let size = [rgba.width() as usize, rgba.height() as usize];
             let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
             let texture = ctx.load_texture(&key, color, egui::TextureOptions::LINEAR);
-            self.content.icons.insert(key, texture);
+            let ready_at = ctx.input(|i| i.time);
+            self.content.icons.insert(key, (texture, ready_at));
         }
     }
 
@@ -724,20 +726,31 @@ impl App {
         } else {
             response.hovered()
         };
-        let hover_t = if motion::reduced() {
-            if hovered { 1.0 } else { 0.0 }
-        } else {
-            ui.ctx()
-                .animate_bool_with_time(response.id.with("card_hover"), hovered, 0.16)
-        };
-        let paint = rect;
+        let hover_t =
+            motion::animate_eased(ui.ctx(), response.id.with("card_hover"), hovered, 0.16);
+        let press = motion::press_amount_clicked(
+            ui,
+            response.id.with("card_press"),
+            response.is_pointer_button_down_on(),
+            response.clicked(),
+        );
+        let paint = rect.shrink2(egui::vec2(0.55 * press, 0.35 * press));
+        let fill = motion::mix(
+            motion::mix(t::surface(), t::wash(), 0.72 * hover_t),
+            motion::mix(t::wash(), t::control(), 0.24),
+            press,
+        );
         ui.painter().rect(
             paint,
             motion::R_CARD,
-            motion::mix(t::surface(), t::wash(), 0.72 * hover_t),
+            fill,
             egui::Stroke::new(
                 1.0,
-                motion::mix(t::hairline(), t::tint(t::accent(), 0.65), hover_t),
+                motion::mix(
+                    t::hairline(),
+                    t::tint(t::accent(), 0.65),
+                    hover_t.max(press * 0.6),
+                ),
             ),
             egui::StrokeKind::Inside,
         );
@@ -757,25 +770,10 @@ impl App {
         child.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let icon_size = egui::vec2(38.0, 38.0);
-            if let Some(texture) = self.content.icons.get(&key) {
-                let (icon_rect, _) = ui.allocate_exact_size(icon_size, egui::Sense::hover());
-                ui.painter().add(
-                    egui::epaint::RectShape::filled(icon_rect, motion::R, egui::Color32::WHITE)
-                        .with_texture(
-                            texture.id(),
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        ),
-                );
-                ui.painter().rect_stroke(
-                    icon_rect,
-                    motion::R,
-                    egui::Stroke::new(1.0, t::hairline()),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
-                let (icon_rect, _) = ui.allocate_exact_size(icon_size, egui::Sense::hover());
+            let (icon_rect, _) = ui.allocate_exact_size(icon_size, egui::Sense::hover());
+            let paint_placeholder = |painter: &egui::Painter| {
                 let tone = t::monogram_tone(&project.name);
-                ui.painter().rect(
+                painter.rect(
                     icon_rect,
                     motion::R,
                     t::tint(tone, 0.13),
@@ -788,13 +786,38 @@ impl App {
                     .next()
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_default();
-                ui.painter().text(
+                painter.text(
                     icon_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     letter,
                     egui::FontId::new(16.0, bold_family()),
                     tone,
                 );
+            };
+            if let Some((texture, ready_at)) = self.content.icons.get(&key) {
+                let fade = motion::fade_in_since(ui.ctx(), *ready_at, 0.16);
+                if fade < 1.0 {
+                    paint_placeholder(ui.painter());
+                }
+                ui.painter().add(
+                    egui::epaint::RectShape::filled(
+                        icon_rect,
+                        motion::R,
+                        egui::Color32::WHITE.gamma_multiply(fade),
+                    )
+                    .with_texture(
+                        texture.id(),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    icon_rect,
+                    motion::R,
+                    egui::Stroke::new(1.0, t::hairline()),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                paint_placeholder(ui.painter());
             }
             ui.add(
                 egui::Label::new(

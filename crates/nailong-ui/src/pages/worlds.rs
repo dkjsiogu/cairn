@@ -91,12 +91,29 @@ impl App {
         if self.worlds.busy {
             return;
         }
-        let Some(dir) = self.saves_game_dir() else {
+        let Some(row) = self.worlds.row.clone() else {
             return;
+        };
+        if let Some(reason) = self.write_block(Some(&row.id)) {
+            self.worlds.error = Some(reason.into());
+            return;
+        }
+        let (profile, dir) = (row.profile, row.game_dir);
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.worlds.error = Some("游戏正在使用这些世界，退出游戏后再删除".into());
+                return;
+            }
+            Err(e) => {
+                self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
         };
         self.worlds.confirm = None;
         self.worlds.delete_failed = None;
         self.run_saves_task(false, move || {
+            let _lease = lease;
             let result = if permanent {
                 saves::delete_world_permanently(&dir, &world)
             } else {
@@ -114,11 +131,28 @@ impl App {
         if self.worlds.busy {
             return;
         }
-        let Some(dir) = self.saves_game_dir() else {
+        let Some(row) = self.worlds.row.clone() else {
             return;
+        };
+        if let Some(reason) = self.write_block(Some(&row.id)) {
+            self.worlds.error = Some(reason.into());
+            return;
+        }
+        let (profile, dir) = (row.profile, row.game_dir);
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.worlds.error = Some("游戏正在使用这些世界，退出游戏后再删除快照".into());
+                return;
+            }
+            Err(e) => {
+                self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
         };
         self.worlds.confirm_backup = None;
         self.run_saves_task(false, move || {
+            let _lease = lease;
             Msg::SavesDone(
                 snapshots::delete(&dir, &world, &id)
                     .map(|()| "已删除快照".to_string())
@@ -149,8 +183,20 @@ impl App {
         if self.worlds.busy {
             return;
         }
-        let Some(dir) = self.saves_game_dir() else {
+        let Some(row) = self.worlds.row.clone() else {
             return;
+        };
+        let (profile, dir) = (row.profile, row.game_dir);
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.worlds.error = Some("游戏正在使用这些世界，退出游戏后再备份".into());
+                return;
+            }
+            Err(e) => {
+                self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
         };
         let keep = self.worlds.backup.keep;
         self.worlds.busy = true;
@@ -159,6 +205,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.worlds.rx = Some(rx);
         std::thread::spawn(move || {
+            let _lease = lease;
             let result = snapshots::backup(&dir, &world)
                 .map(|snapshot| {
                     let _ = snapshots::prune(&dir, keep);
@@ -177,8 +224,20 @@ impl App {
         if self.worlds.busy {
             return;
         }
-        let Some(dir) = self.saves_game_dir() else {
+        let Some(row) = self.worlds.row.clone() else {
             return;
+        };
+        let (profile, dir) = (row.profile, row.game_dir);
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.worlds.error = Some("游戏正在使用这些世界，退出游戏后再恢复".into());
+                return;
+            }
+            Err(e) => {
+                self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
         };
         self.worlds.busy = true;
         self.worlds.auto_backup_running = false;
@@ -186,6 +245,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.worlds.rx = Some(rx);
         std::thread::spawn(move || {
+            let _lease = lease;
             let result = snapshots::restore(&dir, &world, &id)
                 .map(|path| {
                     format!(
@@ -198,25 +258,146 @@ impl App {
         });
     }
 
-    pub(crate) fn auto_dirs(&self) -> Vec<PathBuf> {
+    pub(crate) fn auto_dirs(&self) -> Vec<(String, PathBuf)> {
         let mut dirs = Vec::new();
         for row in &self.rows {
-            let dir = row.game_dir.clone();
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
+            let entry = (row.profile.clone(), row.game_dir.clone());
+            if !dirs.iter().any(|(_, d)| d == &entry.1) {
+                dirs.push(entry);
             }
-        }
-        if dirs.is_empty() {
-            dirs.push(self.root.dir().to_path_buf());
         }
         dirs
     }
 
-    pub(crate) fn maybe_auto_backup(&mut self) {
-        // 游戏开着时世界文件正在写，等退出后那一份（每局结束都会留）。
-        if !self.worlds.backup.enabled || self.worlds.busy || self.busy.is_some() || self.any_game()
+    /// 全局自动备份失败退避：前两次间隔 120s，连续失败 3 次后重置计数并冷却 1 小时，绝不死循环重试。
+    pub(crate) fn record_global_backup_failure(&mut self, error: &str) {
+        self.worlds.global_backup_failures = self.worlds.global_backup_failures.saturating_add(1);
+        if self.worlds.global_backup_failures < 3 {
+            self.worlds.global_backup_next_at = Some(Instant::now() + Duration::from_secs(120));
+            if self.page != Page::Worlds {
+                self.error = Some(error.to_string());
+            }
+            self.worlds.error = Some(error.to_string());
+        } else {
+            self.worlds.global_backup_failures = 0;
+            self.worlds.global_backup_next_at = Some(Instant::now() + Duration::from_secs(3600));
+            let msg = format!("全局自动备份连续失败 3 次，将在 1 小时后重试：{error}");
+            if self.page != Page::Worlds {
+                self.error = Some(msg.clone());
+            }
+            self.worlds.error = Some(msg);
+        }
+    }
+
+    pub(crate) fn enqueue_row_backup(&mut self, row_id: &str) {
+        if !self
+            .worlds
+            .pending_backup_rows
+            .iter()
+            .any(|id| id == row_id)
+        {
+            self.worlds
+                .pending_backup_rows
+                .push_back(row_id.to_string());
+        }
+        self.worlds.backup_retry_after = None;
+    }
+
+    pub(crate) fn pump_backup_queue(&mut self) {
+        if !self.worlds.backup.enabled || self.worlds.busy || self.busy.is_some() {
+            return;
+        }
+        if let Some(after) = self.worlds.backup_retry_after
+            && Instant::now() < after
         {
             return;
+        }
+        self.worlds.backup_retry_after = None;
+        while let Some(row_id) = self.worlds.pending_backup_rows.pop_front() {
+            if self.is_running(&row_id) {
+                continue;
+            }
+            let Some(row) = self.row(&row_id) else {
+                continue;
+            };
+            if launch::has_active_row_lease_for(&self.root, &row.profile, &row.game_dir) {
+                continue;
+            }
+            let (profile, dir) = (row.profile.clone(), row.game_dir.clone());
+            let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                    continue;
+                }
+            };
+            let keep = self.worlds.backup.keep;
+            self.worlds.backup_in_flight_row = Some(row_id);
+            self.run_saves_task(true, move || {
+                let _lease = lease;
+                Msg::SavesDone(backup_report(
+                    "自动备份完成",
+                    snapshots::backup_all(&dir, keep),
+                ))
+            });
+            return;
+        }
+    }
+
+    pub(crate) fn next_auto_backup_in(&self) -> Option<Duration> {
+        if self.play.allow_close
+            || !self.worlds.backup.enabled
+            || self.worlds.busy
+            || self.busy.is_some()
+        {
+            return None;
+        }
+        if let Some(after) = self.worlds.backup_retry_after {
+            let secs = after.saturating_duration_since(Instant::now());
+            return Some(secs.clamp(Duration::from_secs(1), Duration::from_secs(3600)));
+        }
+        if !self.worlds.pending_backup_rows.is_empty() {
+            return Some(Duration::from_secs(1));
+        }
+        if self.any_game() || self.play.closing_after_sessions || self.play.pending_force_close {
+            return None;
+        }
+        if let Some(after) = self.worlds.global_backup_next_at {
+            let secs = after.saturating_duration_since(Instant::now());
+            return Some(secs.clamp(Duration::from_secs(1), Duration::from_secs(3600)));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let due = self.worlds.backup.interval_minutes.max(1) * 60;
+        let elapsed = now.saturating_sub(self.worlds.backup.last_run);
+        let remain = due.saturating_sub(elapsed).clamp(1, 3600);
+        Some(Duration::from_secs(remain))
+    }
+
+    pub(crate) fn maybe_auto_backup(&mut self) {
+        if self.play.allow_close
+            || !self.worlds.backup.enabled
+            || self.worlds.busy
+            || self.busy.is_some()
+        {
+            return;
+        }
+        if !self.worlds.pending_backup_rows.is_empty() {
+            self.pump_backup_queue();
+            return;
+        }
+        // 托管退出或强退收尾期间不再触发新的周期性全局备份。
+        if self.any_game() || self.play.closing_after_sessions || self.play.pending_force_close {
+            return;
+        }
+        if let Some(after) = self.worlds.global_backup_next_at {
+            if Instant::now() < after {
+                return;
+            }
+            self.worlds.global_backup_next_at = None;
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -230,14 +411,24 @@ impl App {
     }
 
     pub(crate) fn start_auto_backup(&mut self) {
+        let root = self.root.clone();
         let dirs = self.auto_dirs();
         let keep = self.worlds.backup.keep;
+        self.worlds.backup_in_flight_row = None;
         self.run_saves_task(true, move || {
             let mut batch = snapshots::Batch::default();
-            for dir in dirs {
-                let one = snapshots::backup_all(&dir, keep);
-                batch.done += one.done;
-                batch.failed.extend(one.failed);
+            for (profile, dir) in dirs {
+                match launch::acquire_row_write_leases(&root, &profile, &dir) {
+                    Ok(Some(_lease)) => {
+                        let one = snapshots::backup_all(&dir, keep);
+                        batch.done += one.done;
+                        batch.failed.extend(one.failed);
+                    }
+                    Ok(None) => {
+                        // 目录正被游戏或其他进程占用，跳过以免损坏存档。
+                    }
+                    Err(e) => batch.failed.push(format!("{}: {e}", dir.display())),
+                }
             }
             Msg::SavesDone(backup_report("自动备份完成", batch))
         });
@@ -316,6 +507,13 @@ impl App {
         });
         if enabled != self.worlds.backup.enabled {
             self.worlds.backup.enabled = enabled;
+            if !enabled {
+                self.worlds.pending_backup_rows.clear();
+                self.worlds.backup_retry_after = None;
+                self.worlds.backup_failures.clear();
+                self.worlds.global_backup_next_at = None;
+                self.worlds.global_backup_failures = 0;
+            }
             let _ = snapshots::save_config(&self.root, &self.worlds.backup);
         }
     }
@@ -668,9 +866,17 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    // 能直接进世界的版本（1.20 起）：一步开游戏进这个世界。
+                                    // 能直接进世界的版本（1.20 起）：仅在该具体世界被占用时禁用。
                                     if can_enter {
-                                        let block = self.launch_block(&row);
+                                        let occupied_by = self.world_running_by(&game_dir, &world);
+                                        let block = occupied_by
+                                            .as_ref()
+                                            .map(|who| {
+                                                format!(
+                                                    "「{who}」正在游玩「{world}」，如需联机请先启动到主菜单再进局域网"
+                                                )
+                                            })
+                                            .or_else(|| self.launch_block(&row));
                                         let response = ui.add_enabled_ui(block.is_none(), |ui| {
                                             motion::primary_sized_glyph(
                                                 ui,
@@ -876,15 +1082,36 @@ impl App {
         if backup_all {
             let dir = game_dir.clone();
             let keep = self.worlds.backup.keep;
-            self.run_saves_task(false, move || {
-                Msg::SavesDone(backup_report("备份完成", snapshots::backup_all(&dir, keep)))
-            });
+            match launch::acquire_row_write_leases(&self.root, &row.profile, &dir) {
+                Ok(Some(lease)) => {
+                    self.run_saves_task(false, move || {
+                        let _lease = lease;
+                        Msg::SavesDone(backup_report("备份完成", snapshots::backup_all(&dir, keep)))
+                    });
+                }
+                Ok(None) => {
+                    self.worlds.error = Some("游戏正在使用这些世界，退出游戏后再备份".into());
+                }
+                Err(e) => {
+                    self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                }
+            }
         }
         if prune && self.worlds.busy {
             self.worlds.error = Some("正在做快照，完成后再清理".into());
         } else if prune {
-            // 清理可能要把几百 MB 还在用的数据挪进新包，放到后台做。
             let dir = game_dir.clone();
+            let lease = match launch::acquire_row_write_leases(&self.root, &row.profile, &dir) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    self.worlds.error = Some("游戏正在使用这个版本，退出游戏后再清理".into());
+                    return;
+                }
+                Err(e) => {
+                    self.worlds.error = Some(format!("无法锁定版本目录：{e}"));
+                    return;
+                }
+            };
             let keep = self.worlds.backup.keep;
             self.worlds.busy = true;
             self.worlds.auto_backup_running = false;
@@ -894,6 +1121,7 @@ impl App {
             self.worlds.rx = Some(rx);
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
+                let _lease = lease;
                 let result = snapshots::prune(&dir, keep)
                     .map(|(removed, deleted)| {
                         format!("清理了 {removed} 份旧快照、{deleted} 个无用块")
@@ -1342,4 +1570,10 @@ pub(crate) struct WorldsState {
     pub(crate) error: Option<String>,
     pub(crate) backup: snapshots::Config,
     pub(crate) auto_backup_running: bool,
+    pub(crate) pending_backup_rows: VecDeque<String>,
+    pub(crate) backup_retry_after: Option<Instant>,
+    pub(crate) backup_in_flight_row: Option<String>,
+    pub(crate) backup_failures: HashMap<String, u8>,
+    pub(crate) global_backup_next_at: Option<Instant>,
+    pub(crate) global_backup_failures: u8,
 }

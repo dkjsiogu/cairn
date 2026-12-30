@@ -115,6 +115,7 @@ impl ModsState {
     pub fn reset(&mut self) {
         self.list.clear();
         self.sizes.clear();
+        self.scanning = false;
         self.scanned = false;
         self.signature = 0;
         self.updates.clear();
@@ -123,7 +124,9 @@ impl ModsState {
         self.searched = false;
         self.request += 1;
         self.loading = false;
+        self.installing = None;
         self.verdicts = None;
+        self.offline = false;
         self.diff = None;
         self.tab = Tab::Installed;
     }
@@ -173,6 +176,7 @@ impl App {
             self.mods.list.retain(|e| e.kind == ContentKind::Mod);
         }
         let id = server.id.clone();
+        let sel_gen = self.selection_gen;
         self.run(
             move || {
                 let list = installed::scan(&server.dir, ContentKind::Mod);
@@ -187,10 +191,10 @@ impl App {
                 (list, sizes, signature(&dir))
             },
             move |app, (list, sizes, signature)| {
-                app.mods.scanning = false;
-                if app.selected.as_ref() != Some(&id) {
+                if app.selection_gen != sel_gen || app.selected.as_ref() != Some(&id) {
                     return;
                 }
+                app.mods.scanning = false;
                 match list {
                     Ok(list) => {
                         app.mods.list = list;
@@ -238,6 +242,8 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         self.start(
             "装 Mod",
             move |_| {
@@ -282,28 +288,38 @@ impl App {
                     .collect();
                 Ok((files, client, stale))
             },
-            |app, result| match result {
-                Ok((files, client, stale)) => {
-                    app.needs_restart(format!("装了 {} 个 Mod", files.len()));
-                    if client.is_empty() {
-                        app.notice(format!("已装 {} 个 Mod", files.len()));
-                    } else {
-                        app.error = Some(format!(
-                            "{} 声明只在客户端用，开服前停用它",
-                            short_text(&client.join("、"), 80)
-                        ));
+            move |app, result| {
+                let same =
+                    app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id);
+                match result {
+                    Ok((files, client, stale)) => {
+                        if !same {
+                            app.notice(format!("已装 {} 个 Mod", files.len()));
+                            return;
+                        }
+                        app.needs_restart(format!("装了 {} 个 Mod", files.len()));
+                        if client.is_empty() {
+                            app.notice(format!("已装 {} 个 Mod", files.len()));
+                        } else {
+                            app.error = Some(format!(
+                                "{} 声明只在客户端用，开服前停用它",
+                                short_text(&client.join("、"), 80)
+                            ));
+                        }
+                        app.mods.recent = files.into_iter().collect();
+                        app.page = Page::Mods;
+                        app.mods.tab = Tab::Installed;
+                        app.rescan_mods();
+                        if !stale.is_empty() {
+                            app.ask_disable_old(stale);
+                        }
                     }
-                    app.mods.recent = files.into_iter().collect();
-                    app.page = Page::Mods;
-                    app.mods.tab = Tab::Installed;
-                    app.rescan_mods();
-                    if !stale.is_empty() {
-                        app.ask_disable_old(stale);
+                    Err(e) => {
+                        app.error = Some(e.to_string());
+                        if same {
+                            app.rescan_mods();
+                        }
                     }
-                }
-                Err(e) => {
-                    app.error = Some(e.to_string());
-                    app.rescan_mods();
                 }
             },
         );
@@ -363,6 +379,8 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         let entry = entry.clone();
         self.ask(
             &format!("删掉 {}？", entry.name),
@@ -372,15 +390,21 @@ impl App {
                 let path = installed::path_of(&server.dir, &entry);
                 app.run(
                     move || paths::to_trash(&path).map(|()| entry.name),
-                    |app, result| {
+                    move |app, result| {
+                        let same = app.selection_gen == sel_gen
+                            && app.selected.as_ref() == Some(&server_id);
                         match result {
                             Ok(name) => {
-                                app.needs_restart(format!("删了 {name}"));
+                                if same {
+                                    app.needs_restart(format!("删了 {name}"));
+                                }
                                 app.notice(format!("{name} 在回收站里"));
                             }
                             Err(e) => app.error = Some(e.to_string()),
                         }
-                        app.rescan_mods();
+                        if same {
+                            app.rescan_mods();
+                        }
                     },
                 );
             },
@@ -404,6 +428,8 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         self.start(
             "检查更新",
             move |sink| {
@@ -420,13 +446,18 @@ impl App {
                     .collect();
                 Ok(installed::check_updates(&entries, &mc, loader))
             },
-            |app, result| match result {
-                Ok(list) if list.is_empty() => app.notice("都是最新的"),
-                Ok(list) => {
-                    app.mods.updates = list;
-                    app.mods.filter = Filter::Updates;
+            move |app, result| {
+                if app.selection_gen != sel_gen || app.selected.as_ref() != Some(&server_id) {
+                    return;
                 }
-                Err(e) => app.error = Some(e.to_string()),
+                match result {
+                    Ok(list) if list.is_empty() => app.notice("都是最新的"),
+                    Ok(list) => {
+                        app.mods.updates = list;
+                        app.mods.filter = Filter::Updates;
+                    }
+                    Err(e) => app.error = Some(e.to_string()),
+                }
             },
         );
     }
@@ -436,6 +467,8 @@ impl App {
         else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         let done: HashSet<String> = list.iter().map(|c| c.entry.file.clone()).collect();
         self.start(
             "更新 Mod",
@@ -480,18 +513,24 @@ impl App {
                 Ok(list.len())
             },
             move |app, result| {
+                let same =
+                    app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id);
                 match result {
                     Ok(n) => {
-                        app.needs_restart(format!("更新了 {n} 个 Mod"));
-                        app.mods.updates.retain(|c| !done.contains(&c.entry.file));
-                        if app.mods.updates.is_empty() {
-                            app.mods.filter = Filter::All;
+                        if same {
+                            app.needs_restart(format!("更新了 {n} 个 Mod"));
+                            app.mods.updates.retain(|c| !done.contains(&c.entry.file));
+                            if app.mods.updates.is_empty() {
+                                app.mods.filter = Filter::All;
+                            }
                         }
                         report(app, Ok(format!("已更新 {n} 个，旧的在回收站")));
                     }
                     Err(e) => report(app, Err(e)),
                 }
-                app.rescan_mods();
+                if same {
+                    app.rescan_mods();
+                }
             },
         );
     }
@@ -499,6 +538,8 @@ impl App {
     /// 找一找哪些 Mod 不该装在服务端。
     fn check_sides(&mut self) {
         let Some(dir) = self.mods_dir() else { return };
+        let sel_gen = self.selection_gen;
+        let server_id = self.selected.clone();
         self.start(
             "查客户端 Mod",
             move |sink| {
@@ -518,12 +559,17 @@ impl App {
                     .collect();
                 Ok((list, offline))
             },
-            |app, result| match result {
-                Ok((list, offline)) => {
-                    app.mods.verdicts = Some(list);
-                    app.mods.offline = offline;
+            move |app, result| {
+                if app.selection_gen != sel_gen || app.selected != server_id {
+                    return;
                 }
-                Err(e) => report(app, Err(e)),
+                match result {
+                    Ok((list, offline)) => {
+                        app.mods.verdicts = Some(list);
+                        app.mods.offline = offline;
+                    }
+                    Err(e) => report(app, Err(e)),
+                }
             },
         );
     }
@@ -541,6 +587,8 @@ impl App {
         } else {
             picked
         };
+        let sel_gen = self.selection_gen;
+        let server_id = self.selected.clone();
         self.start(
             "和客户端比对",
             move |sink| {
@@ -551,9 +599,14 @@ impl App {
                 let ours = sides::scan(&dir, sink)?;
                 Ok((client, sides::compare(&ours, &theirs)))
             },
-            |app, result| match result {
-                Ok(diff) => app.mods.diff = Some(diff),
-                Err(e) => report(app, Err(e)),
+            move |app, result| {
+                if app.selection_gen != sel_gen || app.selected != server_id {
+                    return;
+                }
+                match result {
+                    Ok(diff) => app.mods.diff = Some(diff),
+                    Err(e) => report(app, Err(e)),
+                }
             },
         );
     }
@@ -570,6 +623,7 @@ impl App {
             return;
         };
         self.mods.request += 1;
+        let sel_gen = self.selection_gen;
         let request = self.mods.request;
         self.mods.loading = true;
         self.mods.searched = true;
@@ -577,7 +631,7 @@ impl App {
         let work =
             move || -> Result<SearchPage> { mods::search_server(&query, &mc, loader, offset, 30) };
         self.run(work, move |app, result| {
-            if app.mods.request != request {
+            if app.selection_gen != sel_gen || app.mods.request != request {
                 return;
             }
             app.mods.loading = false;
@@ -624,6 +678,8 @@ impl App {
         else {
             return;
         };
+        let sel_gen = self.selection_gen;
+        let server_id = server.id.clone();
         let id = key(&project);
         let name = project.name.clone();
         let started = self.start(
@@ -632,10 +688,16 @@ impl App {
                 mods::install_project(&server.dir, ContentKind::Mod, &project, &mc, loader, sink)
             },
             move |app, result| {
-                app.mods.installing = None;
+                let same =
+                    app.selection_gen == sel_gen && app.selected.as_ref() == Some(&server_id);
+                if same {
+                    app.mods.installing = None;
+                }
                 match result {
                     Ok(done) => {
-                        app.needs_restart(format!("装了 {name}"));
+                        if same {
+                            app.needs_restart(format!("装了 {name}"));
+                        }
                         let more = done.downloaded.saturating_sub(1);
                         app.notice(if more > 0 {
                             format!("已装 {name}，带上 {more} 个前置")
@@ -645,7 +707,9 @@ impl App {
                     }
                     Err(e) => report(app, Err(e)),
                 }
-                app.rescan_mods();
+                if same {
+                    app.rescan_mods();
+                }
             },
         );
         if started {
@@ -1251,5 +1315,36 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (paths::canonical(a), paths::canonical(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_clears_scanning_installing_and_per_server_flags() {
+        let ctx = egui::Context::default();
+        let mut state = ModsState::new(&ctx);
+        state.scanning = true;
+        state.scanned = true;
+        state.loading = true;
+        state.searched = true;
+        state.installing = Some("Modrinth:sodium".into());
+        state.offline = true;
+        state.verdicts = Some(Vec::new());
+        state.tab = Tab::Browse;
+
+        state.reset();
+
+        assert!(!state.scanning);
+        assert!(!state.scanned);
+        assert!(!state.loading);
+        assert!(!state.searched);
+        assert_eq!(state.installing, None);
+        assert!(!state.offline);
+        assert!(state.verdicts.is_none());
+        assert!(state.diff.is_none());
+        assert_eq!(state.tab, Tab::Installed);
     }
 }

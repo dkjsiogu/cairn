@@ -318,6 +318,421 @@ pub struct Settings {
     pub bench: Option<BenchVerdict>,
     /// 这个版本玩过之后从 GC 日志里学到的；有它时，自动内存按它算。
     pub learned: Option<Learned>,
+    /// 其他运行中会话已预留的堆内存总量（MB）；单会话为 0。
+    pub reserved_mb: u32,
+}
+
+/// 一条运行中会话的内存预留记录（使用全局唯一 `reservation_id` 与进程启动时间戳防 PID 复用）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryReservation {
+    pub reservation_id: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub owner_start_id: u64,
+    pub heap_mb: u32,
+    pub started_at: u64,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub game_dir_key: Option<String>,
+}
+
+/// 原子预占位 RAII 守卫：Drop 时自动释放临时预留，除非移交给运行中会话。
+pub struct ReservationGuard {
+    root: Root,
+    reservation_id: String,
+    active: bool,
+}
+
+impl ReservationGuard {
+    pub fn reservation_id(&self) -> &str {
+        &self.reservation_id
+    }
+
+    /// 交由长生命周期子进程（已更新为真实 JVM PID）托管后调用，避免 Drop 提前释放。
+    pub fn disarm(mut self) -> String {
+        self.active = false;
+        std::mem::take(&mut self.reservation_id)
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.active && !self.reservation_id.is_empty() {
+            release_memory_id(&self.root, &self.reservation_id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct MemoryLedger {
+    #[serde(default)]
+    entries: Vec<MemoryReservation>,
+}
+
+const RESERVATION_TTL_SECS: u64 = 24 * 3600;
+
+fn ledger_path(root: &Root) -> std::path::PathBuf {
+    root.cache().join("memory-reservations.json")
+}
+
+fn ledger_lock_path(root: &Root) -> std::path::PathBuf {
+    root.cache().join("memory-reservations.lock")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Ok(text) => {
+                // 跳过括号里的 comm，后面第一个字段是进程状态（Z 为僵尸）。
+                if let Some(after) = text.rsplit_once(')').map(|(_, r)| r.trim_start()) {
+                    return !after.starts_with('Z');
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const EPERM: i32 = 1;
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(h_process: *mut core::ffi::c_void, lp_exit_code: *mut u32)
+            -> i32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+fn load_ledger(root: &Root) -> MemoryLedger {
+    std::fs::read(ledger_path(root))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_id(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = text.rsplit_once(')')?.1.trim_start();
+    // 跳过 pid/comm 之后，索引 19 即第 22 字段 starttime。
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+#[cfg(windows)]
+fn process_start_id(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetProcessTimes(
+            h_process: *mut core::ffi::c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut create = FileTime { low: 0, high: 0 };
+    let mut exit = FileTime { low: 0, high: 0 };
+    let mut kernel = FileTime { low: 0, high: 0 };
+    let mut user = FileTime { low: 0, high: 0 };
+    let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((create.high as u64) << 32) | (create.low as u64))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn process_start_id(_pid: u32) -> Option<u64> {
+    None
+}
+
+fn is_pid_alive(pid: u32, expected_start_id: u64) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    if expected_start_id > 0
+        && let Some(actual) = process_start_id(pid)
+    {
+        return actual == expected_start_id;
+    }
+    true
+}
+
+fn prune_ledger(ledger: &mut MemoryLedger, now: u64) -> bool {
+    let before = ledger.entries.len();
+    // 存活进程（且创建时间匹配，防 PID 复用）绝不因超过 24 小时而被强删。
+    ledger.entries.retain(|e| {
+        if e.pid == 0 {
+            now.saturating_sub(e.started_at) <= RESERVATION_TTL_SECS
+        } else {
+            is_pid_alive(e.pid, e.owner_start_id)
+        }
+    });
+    ledger.entries.len() != before
+}
+
+fn sum_reservations(ledger: &MemoryLedger, exclude_id: Option<&str>) -> u32 {
+    ledger
+        .entries
+        .iter()
+        .filter(|e| exclude_id != Some(e.reservation_id.as_str()))
+        .fold(0u32, |acc, e| acc.saturating_add(e.heap_mb))
+}
+
+/// 读取当前仍存活会话已预留的堆内存总量（MB），自动清理死 PID 与无效过期条目。
+pub fn reserved_memory_mb(root: &Root) -> u32 {
+    crate::lock::with_file_lock(&ledger_lock_path(root), || {
+        let mut ledger = load_ledger(root);
+        let pruned = prune_ledger(&mut ledger, unix_now());
+        if pruned && let Ok(bytes) = serde_json::to_vec_pretty(&ledger) {
+            let _ = crate::paths::write_atomic(&ledger_path(root), &bytes);
+        }
+        Ok(sum_reservations(&ledger, None))
+    })
+    .unwrap_or(0)
+}
+
+/// 原子登记一条全局唯一内存预留，返回 Drop 时自动回滚的 [`ReservationGuard`]。
+pub fn reserve_memory_auto(
+    root: &Root,
+    reservation_id: &str,
+    owner_pid: u32,
+    heap_mb: u32,
+) -> Result<ReservationGuard> {
+    reserve_memory_inner(root, reservation_id, owner_pid, heap_mb, None, None)
+}
+
+/// 原子登记一条绑定到特定版本与游戏目录的内存预留（即使启动器退出、JVM 仍在后台存活也能被识别）。
+pub fn reserve_memory_for(
+    root: &Root,
+    reservation_id: &str,
+    owner_pid: u32,
+    heap_mb: u32,
+    profile: &str,
+    game_dir: &std::path::Path,
+) -> Result<ReservationGuard> {
+    reserve_memory_inner(
+        root,
+        reservation_id,
+        owner_pid,
+        heap_mb,
+        Some(profile.to_string()),
+        Some(crate::lock::path_identity_key(game_dir)),
+    )
+}
+
+fn reserve_memory_inner(
+    root: &Root,
+    reservation_id: &str,
+    owner_pid: u32,
+    heap_mb: u32,
+    profile: Option<String>,
+    game_dir_key: Option<String>,
+) -> Result<ReservationGuard> {
+    crate::lock::with_file_lock(&ledger_lock_path(root), || {
+        let now = unix_now();
+        let mut ledger = load_ledger(root);
+        prune_ledger(&mut ledger, now);
+        ledger
+            .entries
+            .retain(|e| e.reservation_id != reservation_id);
+        ledger.entries.push(MemoryReservation {
+            reservation_id: reservation_id.to_string(),
+            pid: owner_pid,
+            owner_start_id: process_start_id(owner_pid).unwrap_or(0),
+            heap_mb,
+            started_at: now,
+            profile,
+            game_dir_key,
+        });
+        let bytes = serde_json::to_vec_pretty(&ledger)
+            .map_err(|e| crate::error::Error::Plain(e.to_string()))?;
+        crate::paths::write_atomic(&ledger_path(root), &bytes)
+    })?;
+    Ok(ReservationGuard {
+        root: root.clone(),
+        reservation_id: reservation_id.to_string(),
+        active: true,
+    })
+}
+
+/// 探测是否存在与指定版本或游戏目录关联且仍然存活（含游离后台）的 JVM 预留记录。
+pub fn has_live_jvm_for_dir(root: &Root, profile: &str, game_dir: &std::path::Path) -> bool {
+    let dir_key = crate::lock::path_identity_key(game_dir);
+    crate::lock::with_file_lock(&ledger_lock_path(root), || {
+        let mut ledger = load_ledger(root);
+        let pruned = prune_ledger(&mut ledger, unix_now());
+        if pruned && let Ok(bytes) = serde_json::to_vec_pretty(&ledger) {
+            let _ = crate::paths::write_atomic(&ledger_path(root), &bytes);
+        }
+        Ok(ledger.entries.iter().any(|e| {
+            e.profile.as_deref() == Some(profile)
+                || e.game_dir_key.as_deref() == Some(dir_key.as_str())
+        }))
+    })
+    .unwrap_or(false)
+}
+
+/// `plan_and_reserve` 的目标会话身份与目录信息。
+pub(crate) struct ReservationTarget<'a> {
+    pub id: &'a str,
+    pub owner_pid: u32,
+    pub profile: &'a str,
+    pub game_dir: &'a std::path::Path,
+}
+
+/// 在单把 `memory-reservations.lock` 下读取活跃预留、计算最终 `Plan` 并写入临时预占位。
+pub(crate) fn plan_and_reserve(
+    root: &Root,
+    target: ReservationTarget<'_>,
+    machine: &Machine,
+    work: &Workload,
+    settings: &Settings,
+) -> Result<(Plan, ReservationGuard)> {
+    let dir_key = crate::lock::path_identity_key(target.game_dir);
+    let computed = crate::lock::with_file_lock(&ledger_lock_path(root), || {
+        let now = unix_now();
+        let mut ledger = load_ledger(root);
+        prune_ledger(&mut ledger, now);
+        let reserved_mb = sum_reservations(&ledger, Some(target.id));
+        let mut effective = settings.clone();
+        effective.reserved_mb = reserved_mb;
+        let computed = plan(machine, work, &effective);
+        ledger.entries.retain(|e| e.reservation_id != target.id);
+        ledger.entries.push(MemoryReservation {
+            reservation_id: target.id.to_string(),
+            pid: target.owner_pid,
+            owner_start_id: process_start_id(target.owner_pid).unwrap_or(0),
+            heap_mb: computed.heap_mb,
+            started_at: now,
+            profile: Some(target.profile.to_string()),
+            game_dir_key: Some(dir_key),
+        });
+        let bytes = serde_json::to_vec_pretty(&ledger)
+            .map_err(|e| crate::error::Error::Plain(e.to_string()))?;
+        crate::paths::write_atomic(&ledger_path(root), &bytes)?;
+        Ok(computed)
+    })?;
+    Ok((
+        computed,
+        ReservationGuard {
+            root: root.clone(),
+            reservation_id: target.id.to_string(),
+            active: true,
+        },
+    ))
+}
+
+/// 子进程 `spawn()` 成功后，将临时 owner PID 与进程创建时间更新为真实 JVM PID。
+/// 若找不到对应预留条目，明确返回 `Err`。
+pub fn update_reservation_pid(root: &Root, reservation_id: &str, jvm_pid: u32) -> Result<()> {
+    crate::lock::with_file_lock(&ledger_lock_path(root), || {
+        let mut ledger = load_ledger(root);
+        let _pruned = prune_ledger(&mut ledger, unix_now());
+        let Some(entry) = ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.reservation_id == reservation_id)
+        else {
+            return Err(crate::error::Error::Plain(format!(
+                "找不到内存预留条目：{reservation_id}"
+            )));
+        };
+        entry.pid = jvm_pid;
+        entry.owner_start_id = process_start_id(jvm_pid).unwrap_or(0);
+        let bytes = serde_json::to_vec_pretty(&ledger)
+            .map_err(|e| crate::error::Error::Plain(e.to_string()))?;
+        crate::paths::write_atomic(&ledger_path(root), &bytes)
+    })
+}
+
+/// 按全局唯一 `reservation_id` 释放内存预留。
+pub fn release_memory_id(root: &Root, reservation_id: &str) {
+    let _ = crate::lock::with_file_lock(&ledger_lock_path(root), || {
+        let mut ledger = load_ledger(root);
+        let pruned = prune_ledger(&mut ledger, unix_now());
+        let before = ledger.entries.len();
+        ledger
+            .entries
+            .retain(|e| e.reservation_id != reservation_id);
+        if (pruned || ledger.entries.len() != before)
+            && let Ok(bytes) = serde_json::to_vec_pretty(&ledger)
+        {
+            let _ = crate::paths::write_atomic(&ledger_path(root), &bytes);
+        }
+        Ok(())
+    });
 }
 
 /// 通用测试（`bench.rs`）对某个 Java 的结论。
@@ -570,6 +985,7 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
     steps.push(detail);
 
     let nonheap = non_heap(work);
+    let reserved = settings.reserved_mb;
     let mut cap = machine.total_mb.map(|total| {
         let reserve = reserve(total);
         let cap = floor_to(total.saturating_sub(reserve + nonheap), 512).max(MIN_HEAP_MB);
@@ -582,6 +998,26 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
         ));
         cap
     });
+    if reserved > 0 {
+        steps.push(format!("其他运行中会话已预留 {}", gb(reserved)));
+    }
+    let effective_cap = if reserved > 0 {
+        machine.total_mb.map(|total| {
+            let reserve = reserve(total);
+            let rem = total.saturating_sub(reserve + nonheap + reserved);
+            let base = floor_to(rem, 512).max(MIN_HEAP_MB);
+            if cap.is_some_and(|c| c >= AUTO_MIN_MB) {
+                base.max(AUTO_MIN_MB)
+            } else {
+                base
+            }
+        })
+    } else {
+        cap
+    };
+    let effective_available = machine
+        .available_mb
+        .map(|avail| avail.saturating_sub(reserved));
     if machine.total_mb.is_none() {
         steps.push(format!(
             "没读到电脑内存，按 {} 处理",
@@ -592,6 +1028,11 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
         cap = Some(cap.unwrap_or(MAX_32BIT_MB).min(MAX_32BIT_MB));
         steps.push(format!("32 位 Java 最多 {}", gb(MAX_32BIT_MB)));
     }
+    let effective_cap = if !work.java_64bit {
+        Some(effective_cap.unwrap_or(MAX_32BIT_MB).min(MAX_32BIT_MB))
+    } else {
+        effective_cap
+    };
 
     let zgc_ok = work.java_major >= 17 && work.java_64bit;
     let official_zgc = work.official_has("-XX:+UseZGC");
@@ -689,7 +1130,7 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
                         .total_mb
                         .is_some_and(|total| total >= ZGC_MIN_TOTAL_MB)
                     && g1_guess >= ZGC_MIN_HEAP_MB
-                    && cap.is_some_and(|cap| cap >= zgc_heap);
+                    && effective_cap.is_some_and(|cap| cap >= zgc_heap);
                 if strong {
                     steps.push("回收器 ZGC：堆很大，核和内存也够，用分代 ZGC 消除回收停顿".into());
                     Collector::Zgc
@@ -726,6 +1167,15 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
                         "手动设置的 {} 超过建议上限 {}，可能挤占系统内存",
                         gb(heap),
                         gb(cap)
+                    ));
+                } else if reserved > 0
+                    && let Some(eff_cap) = effective_cap
+                    && heap > eff_cap
+                {
+                    heap_warnings.push(format!(
+                        "多开总内存吃紧：其他会话已预留 {}，手动设置的 {} 可能挤占系统内存",
+                        gb(reserved),
+                        gb(heap)
                     ));
                 }
                 heap_steps.push(format!("最大堆 {}：手动设置", gb(heap)));
@@ -766,16 +1216,29 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
                     ));
                     want = floor;
                 }
-                let limit = cap.unwrap_or(UNKNOWN_MACHINE_MB);
+                let limit = effective_cap.unwrap_or(UNKNOWN_MACHINE_MB);
                 let heap = want.min(limit).max(MIN_HEAP_MB);
                 if heap < want {
-                    heap_steps.push(format!("最大堆 {}：受电脑内存限制", gb(heap)));
-                    if heap < need {
+                    if reserved > 0 {
+                        heap_steps.push(format!(
+                            "最大堆 {}：扣除其他会话预留 {} 后安全降档",
+                            gb(heap),
+                            gb(reserved)
+                        ));
                         heap_warnings.push(format!(
-                            "电脑内存偏少，这个版本建议 {}，现在只能给 {}",
-                            gb(need),
+                            "多开总内存吃紧：其他会话已预留 {}，本次自动降档为 {}",
+                            gb(reserved),
                             gb(heap)
                         ));
+                    } else {
+                        heap_steps.push(format!("最大堆 {}：受电脑内存限制", gb(heap)));
+                        if heap < need {
+                            heap_warnings.push(format!(
+                                "电脑内存偏少，这个版本建议 {}，现在只能给 {}",
+                                gb(need),
+                                gb(heap)
+                            ));
+                        }
                     }
                 } else {
                     heap_steps.push(format!("最大堆 {}", gb(heap)));
@@ -787,9 +1250,9 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
     };
     // 初始堆等于最大堆，一开始就要占住整个堆。ZGC 会立刻向系统要实打实的内存，
     // 不够就直接启动失败，所以看此刻空闲的内存，而不是总内存。
-    let roomy = |heap: u32| match (machine.available_mb, machine.total_mb) {
+    let roomy = |heap: u32| match (effective_available, machine.total_mb) {
         (Some(available), _) => available >= heap + nonheap + 1024,
-        (None, Some(total)) => total >= heap + nonheap + reserve(total) + 2048,
+        (None, Some(total)) => total >= heap + nonheap + reserve(total) + reserved + 2048,
         (None, None) => false,
     };
     let (mut heap, mut heap_steps, mut heap_warnings) = size_heap(collector);
@@ -820,14 +1283,24 @@ pub fn plan(machine: &Machine, work: &Workload, settings: &Settings) -> Plan {
         }
     };
 
-    if let Some(available) = machine.available_mb
+    if let Some(available) = effective_available
         && !zgc_warned
         && available < heap + nonheap
     {
-        warnings.push(format!(
-            "现在只剩 {} 可用内存，先关掉一些程序会更流畅",
-            gb(floor_to(available, 128))
-        ));
+        if reserved > 0 {
+            if !warnings.iter().any(|w| w.contains("多开总内存吃紧")) {
+                warnings.push(format!(
+                    "多开总内存吃紧：扣除已预留 {} 后仅剩 {}，先关掉多余程序会更流畅",
+                    gb(reserved),
+                    gb(floor_to(available, 128))
+                ));
+            }
+        } else {
+            warnings.push(format!(
+                "现在只剩 {} 可用内存，先关掉一些程序会更流畅",
+                gb(floor_to(available, 128))
+            ));
+        }
     }
 
     let verified = work.java_major <= NEWEST_VERIFIED_JAVA;
@@ -1464,5 +1937,189 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reserved_memory_downgrades_auto_without_blocking_manual() {
+        let pc = Machine {
+            total_mb: Some(16 * 1024),
+            available_mb: Some(10 * 1024),
+            threads: 8,
+        };
+        let pack = work(21, Loader::Forge, 150);
+        // 单会话：6.5 GB。
+        assert_eq!(auto(&pc, &pack).heap_mb, 6656);
+
+        // 另一会话预留 7.5 GB：有效上限 16 - 3.2 - 1.07 - 7.5 = 4.23 -> 4 GB。
+        let auto_plan = plan(
+            &pc,
+            &pack,
+            &Settings {
+                reserved_mb: 7680,
+                ..Default::default()
+            },
+        );
+        assert_eq!(auto_plan.heap_mb, 4096);
+        assert!(
+            auto_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("多开总内存吃紧")),
+            "{:?}",
+            auto_plan.warnings
+        );
+
+        // 极端预留也不低于 AUTO_MIN_MB。
+        let floor_plan = plan(
+            &pc,
+            &pack,
+            &Settings {
+                reserved_mb: 14 * 1024,
+                ..Default::default()
+            },
+        );
+        assert_eq!(floor_plan.heap_mb, AUTO_MIN_MB);
+
+        // 手动设置只提醒、绝不硬拦。
+        let manual = plan(
+            &pc,
+            &pack,
+            &Settings {
+                memory_mb: Some(8192),
+                reserved_mb: 8192,
+                ..Default::default()
+            },
+        );
+        assert_eq!(manual.heap_mb, 8192);
+        assert!(
+            manual.warnings.iter().any(|w| w.contains("多开总内存吃紧")),
+            "{:?}",
+            manual.warnings
+        );
+    }
+
+    #[test]
+    fn memory_ledger_uses_global_ids_raii_rollback_and_keeps_long_lived_pids() {
+        let dir =
+            std::env::temp_dir().join(format!("cairn-ledger-{}", uuid::Uuid::new_v4().simple()));
+        let root = Root::new(&dir);
+        let me = std::process::id();
+        let g1 = reserve_memory_auto(&root, "procA-s1", me, 4096).unwrap();
+        let g2 = reserve_memory_auto(&root, "procB-s1", me, 2048).unwrap();
+        assert_eq!(reserved_memory_mb(&root), 6144);
+        // 更新 PID 后仍计入。
+        update_reservation_pid(&root, g1.reservation_id(), me).unwrap();
+        // 同 reservation_id 覆盖而非叠加。
+        let g2_new = reserve_memory_auto(&root, "procB-s1", me, 3072).unwrap();
+        assert_eq!(reserved_memory_mb(&root), 7168);
+        // RAII Drop 自动回滚。
+        drop(g2_new);
+        assert_eq!(reserved_memory_mb(&root), 4096);
+        drop(g2);
+        assert_eq!(reserved_memory_mb(&root), 4096);
+        // 更新不存在的条目应报错。
+        assert!(update_reservation_pid(&root, "missing-id", me).is_err());
+        // 存活 PID 即使 started_at 超过 24 小时也绝不误删；PID 复用（owner_start_id 不匹配）与死 PID 会被清理。
+        let my_start = process_start_id(me).unwrap_or(0);
+        let ledger = MemoryLedger {
+            entries: vec![
+                MemoryReservation {
+                    reservation_id: "long-lived".into(),
+                    pid: me,
+                    owner_start_id: my_start,
+                    heap_mb: 1024,
+                    started_at: 0,
+                    profile: None,
+                    game_dir_key: None,
+                },
+                MemoryReservation {
+                    reservation_id: "dead".into(),
+                    pid: u32::MAX - 1,
+                    owner_start_id: 0,
+                    heap_mb: 8192,
+                    started_at: unix_now(),
+                    profile: Some("dead-pack".into()),
+                    game_dir_key: None,
+                },
+                MemoryReservation {
+                    reservation_id: "reused-pid".into(),
+                    pid: me,
+                    owner_start_id: my_start.saturating_add(999_999),
+                    heap_mb: 4096,
+                    started_at: unix_now(),
+                    profile: None,
+                    game_dir_key: None,
+                },
+            ],
+        };
+        crate::paths::write_atomic(&ledger_path(&root), &serde_json::to_vec(&ledger).unwrap())
+            .unwrap();
+        let expected_after_prune = if my_start > 0 { 1024 } else { 1024 + 4096 };
+        assert_eq!(reserved_memory_mb(&root), expected_after_prune);
+        // 清理 reused-pid（若本平台无 start_id）以便后续精确断言。
+        release_memory_id(&root, "reused-pid");
+        assert_eq!(reserved_memory_mb(&root), 1024);
+
+        // 原子 plan_and_reserve：自动扣减已预留并写入守卫，Drop 立即回滚；同时追踪游离 JVM 目标目录。
+        let pc = Machine {
+            total_mb: Some(16 * 1024),
+            available_mb: Some(10 * 1024),
+            threads: 8,
+        };
+        let pack = work(21, Loader::Forge, 150);
+        let dir1 = dir.join("pack-1");
+        let dir2 = dir.join("pack-2");
+        let (p1, r1) = plan_and_reserve(
+            &root,
+            ReservationTarget {
+                id: "auto-1",
+                owner_pid: me,
+                profile: "pack-1",
+                game_dir: &dir1,
+            },
+            &pc,
+            &pack,
+            &Settings::default(),
+        )
+        .unwrap();
+        assert_eq!(p1.heap_mb, 6656);
+        assert_eq!(reserved_memory_mb(&root), 1024 + 6656);
+        assert!(has_live_jvm_for_dir(&root, "pack-1", &dir.join("other")));
+        assert!(has_live_jvm_for_dir(&root, "other", &dir1));
+        assert!(!has_live_jvm_for_dir(&root, "dead-pack", &dir2));
+        let (p2, r2) = plan_and_reserve(
+            &root,
+            ReservationTarget {
+                id: "auto-2",
+                owner_pid: me,
+                profile: "pack-2",
+                game_dir: &dir2,
+            },
+            &pc,
+            &pack,
+            &Settings::default(),
+        )
+        .unwrap();
+        assert!(
+            p2.heap_mb < p1.heap_mb,
+            "应扣除 r1 预留: {} vs {}",
+            p2.heap_mb,
+            p1.heap_mb
+        );
+        drop(r2);
+        assert!(!has_live_jvm_for_dir(&root, "pack-2", &dir2));
+        assert_eq!(reserved_memory_mb(&root), 1024 + 6656);
+        let id = r1.disarm();
+        assert_eq!(
+            reserved_memory_mb(&root),
+            1024 + 6656,
+            "disarm 后 Drop 不应释放"
+        );
+        assert!(has_live_jvm_for_dir(&root, "pack-1", &dir1));
+        release_memory_id(&root, &id);
+        assert!(!has_live_jvm_for_dir(&root, "pack-1", &dir1));
+        assert_eq!(reserved_memory_mb(&root), 1024);
+        drop(g1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

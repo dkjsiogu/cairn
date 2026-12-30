@@ -111,7 +111,10 @@ pub fn is_up(data: &Data, id: &str) -> bool {
         return false;
     };
     match file.try_lock() {
-        Ok(()) => false,
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
         Err(std::fs::TryLockError::WouldBlock) => true,
         Err(std::fs::TryLockError::Error(_)) => false,
     }
@@ -231,10 +234,53 @@ fn daemon_exe(data: &Data, id: &str) -> Result<PathBuf> {
     if !cfg!(windows) {
         return Ok(exe);
     }
-    // Windows 上运行中的 exe 换不掉：复制一份再跑，更新才不会被它挡住。
-    let copy = run_dir(data, id).join("cairn-server-daemon.exe");
-    std::fs::copy(&exe, &copy).map_err(|e| io(&copy, e))?;
+    // Windows 上运行中的 exe 换不掉：按版本/代际生成唯一副本名，并清理空闲旧副本。
+    let dir = run_dir(data, id);
+    let stamp = std::fs::metadata(&exe)
+        .ok()
+        .map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            format!("{}-{mtime}", m.len())
+        })
+        .unwrap_or_else(|| "0".into());
+    let copy_name = format!(
+        "cairn-server-daemon-{}-{}.exe",
+        crate::paths::sanitize(env!("CARGO_PKG_VERSION")),
+        crate::paths::sanitize(&stamp)
+    );
+    let copy = dir.join(&copy_name);
+    if !copy.is_file() {
+        let tmp = crate::paths::temp_beside(&copy, "tmp");
+        std::fs::copy(&exe, &tmp).map_err(|e| io(&tmp, e))?;
+        if let Err(e) = std::fs::rename(&tmp, &copy) {
+            let _ = std::fs::remove_file(&tmp);
+            if !copy.is_file() {
+                return Err(io(&copy, e));
+            }
+        }
+    }
+    cleanup_old_daemon_exes(&dir, &copy_name);
     Ok(copy)
+}
+
+fn cleanup_old_daemon_exes(dir: &Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == keep_name {
+            continue;
+        }
+        if name.starts_with("cairn-server-daemon") && name.ends_with(".exe") {
+            // 正在运行的旧副本在 Windows 上删不掉，直接跳过。
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// 用 systemd 的用户服务跑：注销、关机时先给 Java 发停止信号，留时间存盘。
@@ -289,20 +335,37 @@ fn serve_with(data: &Data, id: &str, make: MakeCommand<'_>) -> Result<()> {
         .write(true)
         .open(&lock_path)
         .map_err(|e| io(&lock_path, e))?;
-    // 窗口查「在不在」时会锁一下，多试几次，别把它当成另一个守护进程。
+    // 窗口查「在不在」时会锁一下，多试几次，别把它当成另一个守护进程；
+    // 遇到不支持文件锁的系统（Unsupported）温和降级，绝不误报“已在运行”。
     let mut tries = 0;
-    while lock.try_lock().is_err() {
-        tries += 1;
-        if tries > 20 {
-            return Err(Error::Plain("服务器已经在运行".into()));
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tries += 1;
+                if tries > 20 {
+                    return Err(Error::Plain("服务器已经在运行".into()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                return Err(Error::Plain(
+                    "当前文件系统不支持文件锁，无法可靠管理后台服务器".into(),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(&lock_path, e)),
         }
-        std::thread::sleep(Duration::from_millis(25));
     }
     let mut daemon = Daemon {
         data,
         server,
         status: Status {
+            state: State::Starting,
+            started_at: Some(now()),
+            java_pid: None,
             last_snapshot: last_snapshot(data, id),
+            message: None,
+            failed: false,
             ..Status::default()
         },
         dirty: true,
@@ -311,6 +374,8 @@ fn serve_with(data: &Data, id: &str, make: MakeCommand<'_>) -> Result<()> {
         last_daily: None,
         last_settings: Instant::now(),
     };
+    // 在调用 Java 探测之前立刻落盘 Starting，避免重启曾崩溃的服务器时旧 Crashed 误导前端。
+    daemon.write_status();
     let result = daemon.run(make);
     if let Err(e) = &result {
         daemon.say(&e.to_string(), true);

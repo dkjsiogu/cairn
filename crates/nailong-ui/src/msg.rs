@@ -100,6 +100,7 @@ impl App {
                 }
                 Msg::InstallDone(id) => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -117,6 +118,7 @@ impl App {
                 }
                 Msg::InstallFailed(e) => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -132,6 +134,7 @@ impl App {
                 }
                 Msg::InstallCancelled => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -216,6 +219,7 @@ impl App {
                 }
                 Msg::ModsDone(note) => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -229,6 +233,7 @@ impl App {
                 }
                 Msg::ModsFailed(e) => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -240,6 +245,7 @@ impl App {
                 Msg::PackUpgraded(from, result) => self.finish_pack_apply(from, result),
                 Msg::ContentDone(done) => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -247,6 +253,7 @@ impl App {
                 }
                 Msg::ModsCancelled => {
                     self.busy = None;
+                    self.busy_row = None;
                     self.cancel_requested = false;
                     self.activity = None;
                     self.rx = None;
@@ -355,27 +362,82 @@ impl App {
                     self.play.tuning_cache.clear();
                     self.worlds.rx = None;
                     let automatic = std::mem::take(&mut self.worlds.auto_backup_running);
-                    if automatic {
-                        self.worlds.backup.last_run = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or_default();
-                        let _ = snapshots::save_config(&self.root, &self.worlds.backup);
-                    }
+                    let backed_row = self.worlds.backup_in_flight_row.take();
                     match result {
                         Ok(note) => {
+                            if automatic {
+                                if let Some(row_id) = backed_row {
+                                    self.worlds.backup_failures.remove(&row_id);
+                                    self.worlds.backup_retry_after = None;
+                                } else {
+                                    // 仅全局周期备份成功才推进 `last_run` 并重置冷却。
+                                    self.worlds.global_backup_failures = 0;
+                                    self.worlds.global_backup_next_at = None;
+                                    self.worlds.backup.last_run = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or_default();
+                                    let _ = snapshots::save_config(&self.root, &self.worlds.backup);
+                                }
+                            }
                             self.worlds.notice = Some(note);
                             self.worlds.error = None;
                         }
                         Err(e) => {
-                            // 自动备份时玩家多半不在存档页：别的页面也要看得到。
-                            if automatic && self.page != Page::Worlds {
-                                self.error = Some(e.clone());
+                            if automatic {
+                                if let Some(row_id) = backed_row {
+                                    if !self.worlds.backup.enabled {
+                                        self.worlds.backup_retry_after = None;
+                                        let msg = format!("自动备份「{row_id}」失败：{e}");
+                                        if self.page != Page::Worlds {
+                                            self.error = Some(msg.clone());
+                                        }
+                                        self.worlds.error = Some(msg);
+                                        continue;
+                                    }
+                                    let count = self
+                                        .worlds
+                                        .backup_failures
+                                        .entry(row_id.clone())
+                                        .or_insert(0);
+                                    *count = count.saturating_add(1);
+                                    if *count <= 2 {
+                                        self.worlds.backup_retry_after =
+                                            Some(Instant::now() + Duration::from_secs(120));
+                                        if !self
+                                            .worlds
+                                            .pending_backup_rows
+                                            .iter()
+                                            .any(|id| id == &row_id)
+                                        {
+                                            self.worlds.pending_backup_rows.push_back(row_id);
+                                        }
+                                        if self.page != Page::Worlds {
+                                            self.error = Some(e.clone());
+                                        }
+                                        self.worlds.error = Some(e);
+                                    } else {
+                                        // 超出重试上限：移出队列，绝不让托管退出无限挂死。
+                                        self.worlds.backup_retry_after = None;
+                                        let msg =
+                                            format!("自动备份「{row_id}」失败（已重试 2 次）：{e}");
+                                        if self.page != Page::Worlds {
+                                            self.error = Some(msg.clone());
+                                        }
+                                        self.worlds.error = Some(msg);
+                                    }
+                                } else {
+                                    self.record_global_backup_failure(&e);
+                                }
+                            } else {
+                                self.worlds.error = Some(e);
                             }
-                            self.worlds.error = Some(e);
                         }
                     }
                     self.reload_saves();
+                    if self.worlds.backup_retry_after.is_none() {
+                        self.pump_backup_queue();
+                    }
                 }
                 Msg::WorldRemoved {
                     name,
@@ -460,10 +522,12 @@ impl App {
                     match result {
                         Ok(account) => {
                             let name = account.name.clone();
-                            self.accounts
-                                .add(nailong_core::accounts::Account::from_microsoft(account));
-                            if let Err(e) = self.accounts.save(&self.root) {
-                                self.error = Some(e.to_string());
+                            match nailong_core::accounts::upsert_account_locked(
+                                &self.root,
+                                nailong_core::accounts::Account::from_microsoft(account),
+                            ) {
+                                Ok((_, updated)) => self.accounts = updated,
+                                Err(e) => self.error = Some(e.to_string()),
                             }
                             self.login.url = None;
                             self.login.error = None;

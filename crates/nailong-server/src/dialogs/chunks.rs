@@ -36,6 +36,7 @@ impl App {
             return;
         };
         let site = world::site(&self.data, &server);
+        let sel_gen = self.selection_gen;
         let Some(dialog) = &mut self.chunks else {
             return;
         };
@@ -43,15 +44,19 @@ impl App {
         dialog.view.loading = true;
         dialog.error = None;
         dialog.request += 1;
-        let (request, id, dim) = (
+        let (request, id, dim, server_id) = (
             dialog.request,
             dialog.snapshot.clone(),
             dialog.view.dim_dir(),
+            server.id.clone(),
         );
         let same = id.clone();
         self.run(
             move || snapshots::chunk_map_site(&site, &id, &dim),
             move |app, result| {
+                if app.selection_gen != sel_gen || app.selected.as_ref() != Some(&server_id) {
+                    return;
+                }
                 let Some(dialog) = &mut app.chunks else {
                     return;
                 };

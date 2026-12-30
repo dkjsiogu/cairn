@@ -29,6 +29,7 @@ pub struct PlayersState {
     whitelist: bool,
     online_mode: bool,
     loaded: bool,
+    epoch: u64,
 }
 
 impl App {
@@ -41,7 +42,10 @@ impl App {
             return;
         }
         self.players.loading = true;
+        self.players.epoch = self.players.epoch.wrapping_add(1);
+        let epoch = self.players.epoch;
         let id = server.id.clone();
+        let sel_gen = self.selection_gen;
         self.run(
             move || {
                 let props = server.properties();
@@ -52,10 +56,13 @@ impl App {
                 )
             },
             move |app, (list, whitelist, online_mode)| {
-                app.players.loading = false;
-                if app.selected.as_ref() != Some(&id) {
+                if app.selection_gen != sel_gen
+                    || app.selected.as_ref() != Some(&id)
+                    || app.players.epoch != epoch
+                {
                     return;
                 }
+                app.players.loading = false;
                 match list {
                     Ok(list) => {
                         app.players.list = list;
@@ -76,15 +83,24 @@ impl App {
         edit: impl FnOnce(&std::path::Path) -> nailong_core::error::Result<()>,
     ) {
         if self.is_up() {
+            let server_id = self.selected.clone();
+            let sel_gen = self.selection_gen;
             if self.send(Command::Console { line }) {
-                // 等服务器写完名单再读。
+                // 等服务器写完名单再读；若期间切换了服务器则丢弃。
                 let ctx = self.ctx.clone();
                 self.run(
                     move || {
                         std::thread::sleep(std::time::Duration::from_millis(700));
                         ctx.request_repaint();
                     },
-                    |app, ()| app.load_players(),
+                    move |app, ()| {
+                        if app.selection_gen == sel_gen
+                            && server_id.is_some()
+                            && app.selected == server_id
+                        {
+                            app.load_players();
+                        }
+                    },
                 );
             }
             return;
@@ -159,22 +175,29 @@ impl App {
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         self.players.add.clear();
         let online = server.online_mode();
         let lookup = name.clone();
         self.run(
             move || players::lookup(&server.dir, &lookup, online),
-            move |app, result| match result {
-                Ok(uuid) => {
-                    let player = Player {
-                        uuid,
-                        name: name.clone(),
-                        ..Player::default()
-                    };
-                    app.set_whitelisted(&player, true);
-                    app.notice(format!("已把 {name} 加进白名单"));
+            move |app, result| {
+                if app.selection_gen != sel_gen || app.selected.as_ref() != Some(&server_id) {
+                    return;
                 }
-                Err(e) => app.error = Some(e.to_string()),
+                match result {
+                    Ok(uuid) => {
+                        let player = Player {
+                            uuid,
+                            name: name.clone(),
+                            ..Player::default()
+                        };
+                        app.set_whitelisted(&player, true);
+                        app.notice(format!("已把 {name} 加进白名单"));
+                    }
+                    Err(e) => app.error = Some(e.to_string()),
+                }
             },
         );
     }
@@ -426,12 +449,19 @@ impl App {
             return;
         };
         let data = self.data.clone();
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         let player = player.clone();
         self.run(
             move || world::list(&data, &server),
-            move |app, result| match result {
-                Ok(list) => app.pick_player_snapshot(player, list),
-                Err(e) => app.error = Some(e.to_string()),
+            move |app, result| {
+                if app.selection_gen != sel_gen || app.selected.as_ref() != Some(&server_id) {
+                    return;
+                }
+                match result {
+                    Ok(list) => app.pick_player_snapshot(player, list),
+                    Err(e) => app.error = Some(e.to_string()),
+                }
             },
         );
     }

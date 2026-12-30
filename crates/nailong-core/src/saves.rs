@@ -72,14 +72,27 @@ pub fn worlds(game_dir: &Path) -> Result<Vec<World>> {
     Ok(out)
 }
 
-/// 删掉一个世界：整个文件夹移到回收站。
+fn guard_world_delete(game_dir: &Path, name: &str) -> Result<(PathBuf, crate::lock::LeaseGuard)> {
+    let dir = world_dir(game_dir, name)?;
+    if crate::snapshots::world_in_use(&dir) {
+        return Err(Error::Plain(format!(
+            "世界「{name}」正在被游戏使用，无法删除"
+        )));
+    }
+    let lease = crate::launch::acquire_world_lease(game_dir, name)?
+        .ok_or_else(|| Error::Plain(format!("世界「{name}」正在被游戏使用，无法删除")))?;
+    Ok((dir, lease))
+}
+
+/// 删掉一个世界：先校验占用与世界租约，再将整个文件夹移到回收站。
 pub fn delete_world(game_dir: &Path, name: &str) -> Result<()> {
-    crate::paths::to_trash(&world_dir(game_dir, name)?)
+    let (dir, _lease) = guard_world_delete(game_dir, name)?;
+    crate::paths::to_trash(&dir)
 }
 
 /// 直接删掉，找不回来。只在回收站用不了、玩家又确认过时用。
 pub fn delete_world_permanently(game_dir: &Path, name: &str) -> Result<()> {
-    let dir = world_dir(game_dir, name)?;
+    let (dir, _lease) = guard_world_delete(game_dir, name)?;
     fs::remove_dir_all(&dir).map_err(|e| crate::error::io(&dir, e))
 }
 

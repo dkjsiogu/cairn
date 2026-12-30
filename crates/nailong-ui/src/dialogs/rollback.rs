@@ -36,6 +36,33 @@ impl App {
         let Some(dir) = self.content.game_dir.clone() else {
             return;
         };
+        let row_id = self.content.row.as_ref().map(|r| r.id.as_str());
+        if let Some(reason) = self.write_block(row_id) {
+            self.rollback.error = Some(reason.into());
+            return;
+        }
+        let profile = self
+            .content
+            .row
+            .as_ref()
+            .map(|r| r.profile.clone())
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.rollback.error = Some("游戏正在使用这个版本，退出游戏后再修改".into());
+                return;
+            }
+            Err(e) => {
+                self.rollback.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         self.rollback.busy = true;
         self.rollback.notice = None;
         self.rollback.error = None;
@@ -48,6 +75,7 @@ impl App {
             .map(|row| loader_state_files(&self.root, row, &dir))
             .unwrap_or_default();
         std::thread::spawn(move || {
+            let _lease = lease;
             let result = rollback::backup_extra(&dir, "手动恢复点", &loader)
                 .map(|point| {
                     format!(
@@ -68,6 +96,33 @@ impl App {
         let Some(dir) = self.content.game_dir.clone() else {
             return;
         };
+        let row_id = self.content.row.as_ref().map(|r| r.id.as_str());
+        if let Some(reason) = self.write_block(row_id) {
+            self.rollback.error = Some(reason.into());
+            return;
+        }
+        let profile = self
+            .content
+            .row
+            .as_ref()
+            .map(|r| r.profile.clone())
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let lease = match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.rollback.error = Some("游戏正在使用这个版本，退出游戏后再恢复".into());
+                return;
+            }
+            Err(e) => {
+                self.rollback.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         self.rollback.busy = true;
         self.rollback.notice = None;
         self.rollback.error = None;
@@ -75,6 +130,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.rollback.rx = Some(rx);
         std::thread::spawn(move || {
+            let _lease = lease;
             let result = rollback::restore(&dir, &id)
                 .map(|count| format!("已恢复 {count} 个文件；恢复前的状态也留了恢复点"))
                 .map_err(|e| e.to_string());
@@ -94,6 +150,7 @@ impl App {
         let modal_id = egui::Id::unique("rollback_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(elevated_modal_frame())
             .show(ctx, |ui| {
@@ -275,12 +332,36 @@ impl App {
         if let Some(id) = delete
             && let Some(dir) = self.content.game_dir.clone()
         {
-            match rollback::delete(&dir, &id) {
-                Ok(()) => {
-                    self.rollback.notice = Some("已删除恢复点".into());
-                    self.reload_rollback_points();
+            let row_id = self.content.row.as_ref().map(|r| r.id.as_str());
+            if let Some(reason) = self.write_block(row_id) {
+                self.rollback.error = Some(reason.into());
+            } else {
+                let profile = self
+                    .content
+                    .row
+                    .as_ref()
+                    .map(|r| r.profile.clone())
+                    .unwrap_or_else(|| {
+                        dir.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                match launch::acquire_row_write_leases(&self.root, &profile, &dir) {
+                    Ok(Some(_lease)) => match rollback::delete(&dir, &id) {
+                        Ok(()) => {
+                            self.rollback.notice = Some("已删除恢复点".into());
+                            self.reload_rollback_points();
+                        }
+                        Err(e) => self.rollback.error = Some(e.to_string()),
+                    },
+                    Ok(None) => {
+                        self.rollback.error = Some("游戏正在使用这个版本，退出游戏后再删除".into());
+                    }
+                    Err(e) => {
+                        self.rollback.error = Some(format!("无法锁定版本目录：{e}"));
+                    }
                 }
-                Err(e) => self.rollback.error = Some(e.to_string()),
             }
         }
         if close {

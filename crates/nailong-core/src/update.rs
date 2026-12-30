@@ -73,10 +73,10 @@ const MIRROR_LATEST: &str = "https://dkjsiogu.obs.cn-east-3.myhuaweicloud.com/ca
 /// 最新的正式版。先问国内镜像（国内连 GitHub 下载慢），镜像连不上或者读不懂再问 GitHub。
 /// 下载的文件照样按 SHA256SUMS 校验，镜像只是换了个下载地址。
 pub fn latest(http: &Http) -> Result<Release> {
-    if let Ok(value) = http.get_json(MIRROR_LATEST) {
-        if let Some(release) = parse_release(&value) {
-            return Ok(release);
-        }
+    if let Ok(value) = http.get_json(MIRROR_LATEST)
+        && let Some(release) = parse_release(&value)
+    {
+        return Ok(release);
     }
     let value = http.get_json_with_headers(
         &format!("https://api.github.com/repos/{REPO}/releases/latest"),

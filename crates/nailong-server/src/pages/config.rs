@@ -8,6 +8,8 @@ use nailong_core::server::config::{self, Field, File, Hit, Kind};
 pub struct ConfigState {
     files: Vec<File>,
     pub query: String,
+    last_query: String,
+    debounce_until: Option<std::time::Instant>,
     searched: String,
     hits: Option<Vec<Hit>>,
     searching: bool,
@@ -16,6 +18,8 @@ pub struct ConfigState {
     /// 读好列表后要打开的文件。
     pub want: Option<String>,
     loaded: bool,
+    list_epoch: u64,
+    search_epoch: u64,
 }
 
 struct Open {
@@ -58,10 +62,16 @@ impl App {
             self.open_config(&path);
         }
         let id = server.id.clone();
+        let sel_gen = self.selection_gen;
+        self.config.list_epoch = self.config.list_epoch.wrapping_add(1);
+        let epoch = self.config.list_epoch;
         self.run(
             move || config::list(&server),
             move |app, files| {
-                if app.selected.as_ref() != Some(&id) {
+                if app.selection_gen != sel_gen
+                    || app.selected.as_ref() != Some(&id)
+                    || app.config.list_epoch != epoch
+                {
                     return;
                 }
                 app.config.files = files;
@@ -74,24 +84,54 @@ impl App {
         );
     }
 
-    fn search_config(&mut self) {
+    fn search_config(&mut self, ctx: &egui::Context) {
         let query = self.config.query.trim().to_string();
-        if query == self.config.searched || self.config.searching {
+        if query != self.config.last_query {
+            self.config.last_query = query.clone();
+            if query.is_empty() {
+                self.config.debounce_until = None;
+            } else {
+                self.config.debounce_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(180));
+                ctx.request_repaint_after(std::time::Duration::from_millis(185));
+                return;
+            }
+        }
+        if let Some(until) = self.config.debounce_until {
+            let now = std::time::Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until.duration_since(now));
+                return;
+            }
+            self.config.debounce_until = None;
+        }
+        if query == self.config.searched {
             return;
         }
         self.config.searched = query.clone();
+        self.config.search_epoch = self.config.search_epoch.wrapping_add(1);
+        let epoch = self.config.search_epoch;
         if query.is_empty() {
+            self.config.searching = false;
             self.config.hits = None;
             return;
         }
         let Some(server) = self.server().cloned() else {
             return;
         };
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         let files = self.config.files.clone();
         self.config.searching = true;
         self.run(
             move || config::search(&server, &files, &query, 400),
-            |app, hits| {
+            move |app, hits| {
+                if app.selection_gen != sel_gen
+                    || app.selected.as_ref() != Some(&server_id)
+                    || app.config.search_epoch != epoch
+                {
+                    return;
+                }
                 app.config.searching = false;
                 app.config.hits = Some(hits);
             },
@@ -178,7 +218,8 @@ impl App {
                 open_folder(&server.dir.join("config"));
             }
         });
-        self.search_config();
+        let ctx = ui.ctx().clone();
+        self.search_config(&ctx);
         let full = ui.available_rect_before_wrap();
         let left = egui::Rect::from_min_size(full.min, egui::vec2(264.0, full.height()));
         let right = egui::Rect::from_min_max(egui::pos2(left.right() + 18.0, full.top()), full.max);

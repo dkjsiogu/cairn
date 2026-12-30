@@ -501,3 +501,101 @@ fn two_copies_of_one_mod_do_not_swallow_each_other() {
     assert!(content.iter().all(|c| c.case == Case::Unknown));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn apply_and_apply_beside_never_overwrite_locked_target() {
+    let base = temp("locked-apply");
+    let root = Root::new(base.join("root"));
+    let game = root.version_dir("pack");
+    let staging = base.join("staging");
+    played(&game);
+    new_pack(&staging);
+    let plan = plan_for(&game, &staging, None);
+
+    // 1) 原地升级：目标持活跃共享读锁时必须拒绝且不改原目录。
+    let running = crate::launch::acquire_row_shared_leases(&root, "pack", &game)
+        .unwrap()
+        .expect("应拿到模拟运行中的共享读锁");
+    let err = apply(
+        &root,
+        plan,
+        Options {
+            snapshot_worlds: false,
+        },
+        "",
+        &crate::progress::noop(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("正在运行") || err.to_string().contains("修改中"),
+        "意外错误: {err}"
+    );
+    assert!(game.join("mods/update-1.0.jar").is_file());
+    drop(running);
+
+    // 2) 并排升级：若目标名正被共享读锁占用，绝不能覆盖或写入该目标目录。
+    let staging2 = base.join("staging-2");
+    new_pack(&staging2);
+    let plan2 = plan_for(&game, &staging2, None);
+    let locked_dir = root.version_dir("dest");
+    let locked_guard = crate::launch::acquire_row_shared_leases(&root, "dest", &locked_dir)
+        .unwrap()
+        .expect("应拿到目标名共享读锁");
+    // 没写版本 JSON 到 store，finish() 会失败并清理自身选中的 `dest 2`，但被锁定的 `dest` 绝不得被创建或覆盖。
+    let res = apply_beside(&root, plan2, "dest", "", &crate::progress::noop());
+    assert!(res.is_err());
+    assert!(
+        !locked_dir.exists(),
+        "被共享读锁占用的目标名 `dest` 绝不能被 apply_beside 写入"
+    );
+    assert!(
+        !root.version_dir("dest 2").exists(),
+        "失败清理应清除自身独占锁定的临时目标目录"
+    );
+    drop(locked_guard);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn apply_beside_truncates_max_length_name_without_looping() {
+    let base = temp("max-len-beside");
+    let root = Root::new(base.join("root"));
+    let store = root.store();
+    write(
+        &store.version_dir("1.21.1"),
+        "1.21.1.json",
+        r#"{"id":"1.21.1","mainClass":"net.minecraft.client.main.Main","libraries":[]}"#,
+    );
+    write(&store.version_dir("1.21.1"), "1.21.1.jar", "jar");
+    let game = root.version_dir("pack");
+    let staging = base.join("staging");
+    played(&game);
+    new_pack(&staging);
+    let plan = plan_for(&game, &staging, None);
+
+    let full_name = "a".repeat(64);
+    let locked_full =
+        crate::launch::acquire_row_shared_leases(&root, &full_name, &root.version_dir(&full_name))
+            .unwrap()
+            .expect("应锁定 64 字符原名");
+    let locked_fallback = crate::launch::acquire_row_shared_leases(
+        &root,
+        "Minecraft",
+        &root.version_dir("Minecraft"),
+    )
+    .unwrap()
+    .expect("应锁定回落名 Minecraft");
+
+    let report = apply_beside(&root, plan, &full_name, "", &crate::progress::noop()).unwrap();
+    assert!(report.id.chars().count() <= 64, "{}", report.id);
+    assert!(report.id.ends_with(" 2"), "{}", report.id);
+    assert_ne!(report.id, full_name);
+    assert_ne!(report.id, "Minecraft");
+    assert!(root.version_dir(&report.id).is_dir());
+    assert!(!root.version_dir(&full_name).exists());
+    assert!(!root.version_dir("Minecraft").exists());
+
+    drop(locked_fallback);
+    drop(locked_full);
+    let _ = std::fs::remove_dir_all(base);
+}

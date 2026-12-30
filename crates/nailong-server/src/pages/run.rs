@@ -17,6 +17,7 @@ pub struct RunState {
     loading: bool,
     address: String,
     daily: String,
+    epoch: u64,
 }
 
 impl App {
@@ -41,6 +42,10 @@ impl App {
             return;
         }
         r.loading = true;
+        r.epoch = r.epoch.wrapping_add(1);
+        let epoch = r.epoch;
+        let server_id = server.id.clone();
+        let sel_gen = self.selection_gen;
         let root = self.data.root();
         let runtime = self.runtime().cloned();
         self.run(
@@ -52,7 +57,13 @@ impl App {
                 });
                 (javas, chosen, Machine::detect())
             },
-            |app, (javas, chosen, machine)| {
+            move |app, (javas, chosen, machine)| {
+                if app.selection_gen != sel_gen
+                    || app.selected.as_ref() != Some(&server_id)
+                    || app.run_page.epoch != epoch
+                {
+                    return;
+                }
                 let r = &mut app.run_page;
                 r.loading = false;
                 r.javas = javas;

@@ -12,6 +12,10 @@ impl App {
             self.content.error = Some("先在右上角「安装到」选一个版本，再点 +".into());
             return;
         };
+        if let Some(reason) = self.write_block(Some(&row.id)) {
+            self.content.error = Some(reason.into());
+            return;
+        }
         let kind = self.content.kind;
         let loader = match (kind, mod_loader(row.loader)) {
             (mods::ContentKind::Mod, None) => {
@@ -25,10 +29,22 @@ impl App {
             self.content.error = Some("目标目录无效".into());
             return;
         };
+        let lease = match launch::acquire_row_write_leases(&self.root, &row.profile, &game_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.content.error = Some("游戏正在运行或被占用，退出游戏后再安装内容".into());
+                return;
+            }
+            Err(e) => {
+                self.content.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         let token = cancel::reset();
         self.cancel_requested = false;
         self.content.quick = Some(project_key(&project));
         self.busy = Some(Task::Mods);
+        self.busy_row = Some(row.id.clone());
         self.content.error = None;
         self.content.notice = None;
         self.activity = Some(
@@ -49,6 +65,7 @@ impl App {
             })
         };
         cancel::spawn(token, move || {
+            let _lease = lease;
             if let Err(e) = rollback::backup_extra(
                 &game_dir,
                 &format!("安装 {} 前", project.name),
@@ -142,6 +159,10 @@ impl App {
             self.content.error = Some("先在右上角「安装到」选一个版本，再安装内容".into());
             return;
         };
+        if let Some(reason) = self.write_block(Some(&row.id)) {
+            self.content.error = Some(reason.into());
+            return;
+        }
         let loader = mod_loader(row.loader).unwrap_or(mods::Loader::Fabric);
         if self.content.kind == mods::ContentKind::Mod && mod_loader(row.loader).is_none() {
             self.content.error = Some("原版不能安装 Mod，请切到资源包或光影".into());
@@ -176,6 +197,17 @@ impl App {
             self.content.error = Some("目标目录无效".into());
             return;
         };
+        let lease = match launch::acquire_row_write_leases(&self.root, &row.profile, &game_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.content.error = Some("游戏正在运行或被占用，退出游戏后再安装内容".into());
+                return;
+            }
+            Err(e) => {
+                self.content.error = Some(format!("无法锁定版本目录：{e}"));
+                return;
+            }
+        };
         let kind = self.content.kind;
         let mods_dir = game_dir.join(kind.folder());
         let rollback_dir = game_dir.clone();
@@ -188,6 +220,7 @@ impl App {
         let token = cancel::reset();
         self.cancel_requested = false;
         self.busy = Some(Task::Mods);
+        self.busy_row = Some(row.id.clone());
         self.content.error = None;
         self.content.notice = None;
         self.activity = Some(
@@ -211,6 +244,7 @@ impl App {
             })
         };
         cancel::spawn(token, move || {
+            let _lease = lease;
             if let Err(e) = rollback::backup_extra(&rollback_dir, &rollback_reason, &loader_files) {
                 if let Ok(tx) = tx.lock() {
                     let _ = tx.send(Msg::ModsFailed(format!("无法创建恢复点: {e}")));
@@ -314,31 +348,44 @@ impl App {
                         ui.set_width(info_w);
                         ui.horizontal(|ui| {
                             let icon_size = egui::vec2(60.0, 60.0);
-                            if let Some(texture) = self.content.icons.get(&key) {
-                                ui.add(
-                                    egui::Image::from_texture(egui::load::SizedTexture::new(
-                                        texture.id(),
-                                        icon_size,
-                                    ))
-                                    .corner_radius(motion::R),
-                                );
-                            } else {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(icon_size, egui::Sense::hover());
-                                ui.painter().rect_filled(rect, motion::R, t::wash());
+                            let (rect, _) = ui.allocate_exact_size(icon_size, egui::Sense::hover());
+                            let paint_placeholder = |painter: &egui::Painter| {
+                                painter.rect_filled(rect, motion::R, t::wash());
                                 let letter = project
                                     .name
                                     .chars()
                                     .next()
                                     .map(|c| c.to_uppercase().to_string())
                                     .unwrap_or_default();
-                                ui.painter().text(
+                                painter.text(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     letter,
                                     egui::FontId::proportional(24.0),
                                     t::sub(),
                                 );
+                            };
+                            if let Some((texture, ready_at)) = self.content.icons.get(&key) {
+                                let fade = motion::fade_in_since(ui.ctx(), *ready_at, 0.16);
+                                if fade < 1.0 {
+                                    paint_placeholder(ui.painter());
+                                }
+                                ui.painter().add(
+                                    egui::epaint::RectShape::filled(
+                                        rect,
+                                        motion::R,
+                                        egui::Color32::WHITE.gamma_multiply(fade),
+                                    )
+                                    .with_texture(
+                                        texture.id(),
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                    ),
+                                );
+                            } else {
+                                paint_placeholder(ui.painter());
                             }
                             ui.add_space(13.0);
                             ui.vertical(|ui| {
@@ -757,7 +804,25 @@ impl App {
                                     _ => ("内置", t::sub(), t::wash()),
                                 };
                                 ui.horizontal(|ui| {
-                                    tag_fill(ui, label, color, fill);
+                                    if choice.dependency.kind == mods::DependencyKind::Required {
+                                        egui::Frame::new()
+                                            .fill(t::tint(t::accent(), 0.14))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                t::tint(t::accent(), 0.48),
+                                            ))
+                                            .corner_radius(motion::R)
+                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("必需")
+                                                        .size(13.0)
+                                                        .color(t::accent()),
+                                                );
+                                            });
+                                    } else {
+                                        tag_fill(ui, label, color, fill);
+                                    }
                                     ui.add_space(4.0);
                                     let name = choice
                                         .project

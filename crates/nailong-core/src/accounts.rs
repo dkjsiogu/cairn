@@ -179,9 +179,19 @@ fn store_path(root: &Root) -> PathBuf {
     root.dir().join("accounts.json")
 }
 
+fn lock_path(root: &Root) -> PathBuf {
+    root.dir().join("accounts.lock")
+}
+
+fn refresh_lock_path(root: &Root, id: &str) -> PathBuf {
+    root.cache().join("locks").join(format!(
+        "account-refresh-{}.lock",
+        crate::lock::safe_segment(id)
+    ))
+}
+
 impl Accounts {
-    /// 读账户；第一次读时把 0.40 之前的 `account.json` 搬过来。
-    pub fn load(root: &Root) -> Self {
+    fn load_unlocked(root: &Root) -> Self {
         let path = store_path(root);
         if let Ok(bytes) = std::fs::read(&path) {
             return serde_json::from_slice(&bytes).unwrap_or_default();
@@ -189,18 +199,56 @@ impl Accounts {
         let mut accounts = Self::default();
         if let Some(old) = auth::load(root) {
             accounts.add(Account::from_microsoft(old));
-            if accounts.save(root).is_ok() {
+            if accounts.save_unlocked(root).is_ok() {
                 let _ = auth::clear(root);
             }
         }
         accounts
     }
 
-    pub fn save(&self, root: &Root) -> Result<()> {
+    fn save_unlocked(&self, root: &Root) -> Result<()> {
         let path = store_path(root);
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| Error::Login(format!("账户序列化失败: {e}")))?;
         crate::paths::write_atomic_private(&path, &bytes)
+    }
+
+    /// 读账户；第一次读时把 0.40 之前的 `account.json` 搬过来。
+    pub fn load(root: &Root) -> Self {
+        let path = store_path(root);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return serde_json::from_slice(&bytes).unwrap_or_default();
+        }
+        crate::lock::with_file_lock(&lock_path(root), || Ok(Self::load_unlocked(root)))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, root: &Root) -> Result<()> {
+        crate::lock::with_file_lock(&lock_path(root), || self.save_unlocked(root))
+    }
+
+    /// 在全局 `accounts.lock` 下执行事务更新（reload → apply → write_atomic），防并发互相覆盖。
+    pub fn update_locked<T>(root: &Root, f: impl FnOnce(&mut Accounts) -> T) -> Result<T> {
+        crate::lock::with_file_lock(&lock_path(root), || {
+            let mut accounts = Self::load_unlocked(root);
+            let before = accounts.clone();
+            let result = f(&mut accounts);
+            if accounts != before {
+                accounts.save_unlocked(root)?;
+            }
+            Ok(result)
+        })
+    }
+
+    /// 先按 `id` 拿细粒度刷新锁，再拿全局 `accounts.lock` 执行事务更新：
+    /// 防止 UI 重登提交与后台 `ready()` OAuth 刷新交错覆盖同一账户。
+    pub fn update_account_locked<T>(
+        root: &Root,
+        id: &str,
+        f: impl FnOnce(&mut Accounts) -> T,
+    ) -> Result<T> {
+        let refresh_lock = refresh_lock_path(root, id);
+        crate::lock::with_file_lock(&refresh_lock, || Self::update_locked(root, f))
     }
 
     pub fn current(&self) -> Option<&Account> {
@@ -305,114 +353,194 @@ pub enum Ready {
     },
 }
 
+/// 基于磁盘最新状态原子插入或更新账户：
+/// 严格维持 `refresh_lock(id)` → `accounts.lock` 加锁顺序，防止与后台 `ready()` 刷新交错覆盖或死锁。
+pub fn upsert_account_locked(root: &Root, account: Account) -> Result<(String, Accounts)> {
+    for _ in 0..4 {
+        let existing_id = Accounts::load(root)
+            .list
+            .iter()
+            .find(|a| a.same_as(&account))
+            .map(|a| a.id.clone());
+        if let Some(id) = existing_id {
+            let refresh_lock = refresh_lock_path(root, &id);
+            let outcome = crate::lock::with_file_lock(&refresh_lock, || {
+                crate::lock::with_file_lock(&lock_path(root), || {
+                    let mut fresh = Accounts::load_unlocked(root);
+                    if let Some(found) = fresh.list.iter().find(|a| a.same_as(&account))
+                        && found.id != id
+                    {
+                        return Ok(None);
+                    }
+                    let saved_id = fresh.add(account.clone());
+                    fresh.save_unlocked(root)?;
+                    Ok(Some((saved_id, fresh)))
+                })
+            })?;
+            if let Some(result) = outcome {
+                return Ok(result);
+            }
+        } else {
+            let outcome = crate::lock::with_file_lock(&lock_path(root), || {
+                let mut fresh = Accounts::load_unlocked(root);
+                if fresh.list.iter().any(|a| a.same_as(&account)) {
+                    // 并发进程刚新建了同一账户：释放 accounts.lock 后重试，以严格顺序先拿 refresh_lock。
+                    return Ok(None);
+                }
+                let saved_id = fresh.add(account.clone());
+                fresh.save_unlocked(root)?;
+                Ok(Some((saved_id, fresh)))
+            })?;
+            if let Some(result) = outcome {
+                return Ok(result);
+            }
+        }
+    }
+    Err(Error::Login("账户正在并发更新，请稍后重试".into()))
+}
+
 /// 启动前把账户的凭证弄新：微软到期就刷新；外置先 validate 再 refresh。
-/// 刷新后的凭证写回 `accounts.json`。网络不通返回 `Err`，凭证失效返回 `Relogin`。
+/// 刷新按 `account_id` 细粒度加锁，网络请求绝不持有全局 `accounts.lock`；
+/// 写盘时才短暂获取 `accounts.lock` 并只合并该 `id` 的字段。
+/// 网络不通返回 `Err`，凭证失效返回 `Relogin`。
 pub fn ready(root: &Root, id: &str) -> Result<Ready> {
-    let mut accounts = Accounts::load(root);
-    let Some(account) = accounts.get(id).cloned() else {
+    let initial = Accounts::load(root);
+    let Some(account) = initial.get(id).cloned() else {
         return Err(Error::Login("找不到这个账户".into()));
     };
-    let relogin = |accounts: &mut Accounts, reason: &str| -> Result<Ready> {
-        if let Some(a) = accounts.list.iter_mut().find(|a| a.id == id) {
-            a.stale = true;
-        }
-        accounts.save(root)?;
-        Ok(Ready::Relogin {
-            id: id.to_string(),
-            reason: reason.to_string(),
-        })
-    };
-    match &account.login {
-        Login::Offline => Ok(Ready::Go(Identity {
-            name: account.name.clone(),
-            uuid: account.uuid.clone(),
+    if matches!(account.login, Login::Offline) {
+        return Ok(Ready::Go(Identity {
+            name: account.name,
+            uuid: account.uuid,
             access_token: None,
             xuid: None,
             client_id: None,
             user_type: "legacy",
             external: None,
-            kind: account.kind_short(),
-        })),
-        Login::Microsoft { .. } => {
-            let old = account.to_microsoft().expect("是微软账户");
-            let fresh = if old.valid_for(300) {
-                old
-            } else {
-                match auth::refresh_account(&old) {
-                    Ok(fresh) => fresh,
-                    Err(Error::Net { .. }) | Err(Error::Http { .. }) => {
-                        return Err(Error::Login("无法连接微软登录服务器".into()));
-                    }
-                    Err(e) => return relogin(&mut accounts, &e.to_string()),
-                }
-            };
-            let mut updated = Account::from_microsoft(fresh.clone());
-            updated.id = account.id.clone();
-            if updated != account {
-                if let Some(a) = accounts.list.iter_mut().find(|a| a.id == id) {
-                    *a = updated;
-                }
-                accounts.save(root)?;
+            kind: "离线".into(),
+        }));
+    }
+    let mark_stale = |reason: &str| -> Result<Ready> {
+        Accounts::update_locked(root, |accounts| {
+            if let Some(a) = accounts.list.iter_mut().find(|a| a.id == id) {
+                a.stale = true;
             }
-            Ok(Ready::Go(Identity {
-                name: fresh.name,
-                uuid: fresh.uuid,
-                access_token: Some(fresh.access_token),
-                xuid: fresh.xuid,
-                client_id: Some(fresh.client_id),
-                user_type: "msa",
-                external: None,
-                kind: account.kind_short(),
-            }))
-        }
-        Login::External {
-            api,
-            server_name,
-            access_token,
-            client_token,
-            ..
-        } => {
-            let unreachable = || Error::Login(format!("无法连接 {server_name}"));
-            let mut token = access_token.clone();
-            let mut name = account.name.clone();
-            let valid =
-                yggdrasil::validate(api, access_token, client_token).map_err(|_| unreachable())?;
-            if !valid {
-                let refreshed = yggdrasil::refresh(api, access_token, client_token)
-                    .map_err(|_| unreachable())?;
-                match refreshed {
-                    Some((fresh, profile)) if profile.id == account.uuid => {
-                        token = fresh;
-                        name = profile.name;
-                    }
-                    Some(_) => return relogin(&mut accounts, "角色已变更，请重新登录"),
-                    None => return relogin(&mut accounts, "登录已失效"),
-                }
-                if let Some(a) = accounts.list.iter_mut().find(|a| a.id == id) {
-                    if let Login::External { access_token, .. } = &mut a.login {
-                        *access_token = token.clone();
-                    }
-                    a.name = name.clone();
-                    a.stale = false;
-                }
-                accounts.save(root)?;
-            }
-            let metadata = fetch_metadata(api);
-            Ok(Ready::Go(Identity {
-                name,
+        })?;
+        Ok(Ready::Relogin {
+            id: id.to_string(),
+            reason: reason.to_string(),
+        })
+    };
+    let refresh_lock = refresh_lock_path(root, id);
+    crate::lock::with_file_lock(&refresh_lock, || {
+        // 二次检查：若等待期间已有同账号并发线程完成刷新，直接复用新凭证。
+        let latest = Accounts::load(root);
+        let Some(account) = latest.get(id).cloned() else {
+            return Err(Error::Login("找不到这个账户".into()));
+        };
+        match &account.login {
+            Login::Offline => Ok(Ready::Go(Identity {
+                name: account.name.clone(),
                 uuid: account.uuid.clone(),
-                access_token: Some(token),
+                access_token: None,
                 xuid: None,
                 client_id: None,
-                user_type: "mojang",
-                external: Some(External {
-                    api: api.clone(),
-                    metadata,
-                }),
+                user_type: "legacy",
+                external: None,
                 kind: account.kind_short(),
-            }))
+            })),
+            Login::Microsoft { .. } => {
+                let old = account.to_microsoft().expect("是微软账户");
+                let fresh = if old.valid_for(300) {
+                    old
+                } else {
+                    match auth::refresh_account(&old) {
+                        Ok(fresh) => fresh,
+                        Err(Error::Net { .. }) | Err(Error::Http { .. }) => {
+                            return Err(Error::Login("无法连接微软登录服务器".into()));
+                        }
+                        Err(e) => return mark_stale(&e.to_string()),
+                    }
+                };
+                let mut updated = Account::from_microsoft(fresh.clone());
+                updated.id = account.id.clone();
+                if updated.skin.is_none() {
+                    updated.skin = account.skin.clone();
+                }
+                if updated != account {
+                    let next = updated.clone();
+                    Accounts::update_locked(root, |accounts| {
+                        if let Some(a) = accounts.list.iter_mut().find(|a| a.id == id) {
+                            let mut merged = next;
+                            if merged.skin.is_none() {
+                                merged.skin = a.skin.clone();
+                            }
+                            *a = merged;
+                        }
+                    })?;
+                }
+                Ok(Ready::Go(Identity {
+                    name: fresh.name,
+                    uuid: fresh.uuid,
+                    access_token: Some(fresh.access_token),
+                    xuid: fresh.xuid,
+                    client_id: Some(fresh.client_id),
+                    user_type: "msa",
+                    external: None,
+                    kind: account.kind_short(),
+                }))
+            }
+            Login::External {
+                api,
+                server_name,
+                access_token,
+                client_token,
+                ..
+            } => {
+                let unreachable = || Error::Login(format!("无法连接 {server_name}"));
+                let mut token = access_token.clone();
+                let mut name = account.name.clone();
+                let valid = yggdrasil::validate(api, access_token, client_token)
+                    .map_err(|_| unreachable())?;
+                if !valid {
+                    let refreshed = yggdrasil::refresh(api, access_token, client_token)
+                        .map_err(|_| unreachable())?;
+                    match refreshed {
+                        Some((fresh, profile)) if profile.id == account.uuid => {
+                            token = fresh;
+                            name = profile.name;
+                        }
+                        Some(_) => return mark_stale("角色已变更，请重新登录"),
+                        None => return mark_stale("登录已失效"),
+                    }
+                    let (new_token, new_name) = (token.clone(), name.clone());
+                    Accounts::update_locked(root, |accounts| {
+                        if let Some(a) = accounts.list.iter_mut().find(|a| a.id == id) {
+                            if let Login::External { access_token, .. } = &mut a.login {
+                                *access_token = new_token;
+                            }
+                            a.name = new_name;
+                            a.stale = false;
+                        }
+                    })?;
+                }
+                let metadata = fetch_metadata(api);
+                Ok(Ready::Go(Identity {
+                    name,
+                    uuid: account.uuid.clone(),
+                    access_token: Some(token),
+                    xuid: None,
+                    client_id: None,
+                    user_type: "mojang",
+                    external: Some(External {
+                        api: api.clone(),
+                        metadata,
+                    }),
+                    kind: account.kind_short(),
+                }))
+            }
         }
-    }
+    })
 }
 
 /// 接口根路径的元数据，启动时预取给 authlib-injector，省得它自己再连一次。
@@ -551,5 +679,80 @@ mod tests {
         let text = serde_json::to_string(&account).unwrap();
         assert!(!text.contains("password"));
         assert_eq!(account.kind_label(), "Example · 外置登录");
+    }
+
+    #[test]
+    fn update_locked_serializes_concurrent_modifications() {
+        let temp = TempRoot::new("concurrent");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let root = temp.1.clone();
+                scope.spawn(move || {
+                    Accounts::update_locked(&root, |accs| {
+                        accs.add(Account::offline(&format!("Player{i}")));
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let loaded = Accounts::load(&temp.1);
+        assert_eq!(loaded.list.len(), 8);
+    }
+
+    #[test]
+    fn upsert_account_locked_updates_existing_and_serializes_concurrent_inserts() {
+        let temp = TempRoot::new("upsert");
+        let server = yggdrasil::parse_server(
+            "https://skin.example.com/api/yggdrasil",
+            r#"{"meta":{"serverName":"Example"}}"#,
+        )
+        .unwrap();
+        let profile = yggdrasil::Profile {
+            id: "uuid-1".into(),
+            name: "Builder".into(),
+        };
+        let first = Account::external(
+            &server,
+            "me@example.com",
+            "t1".into(),
+            "c1".into(),
+            &profile,
+        );
+        let (first_id, after_first) = upsert_account_locked(&temp.1, first).unwrap();
+        assert_eq!(after_first.list.len(), 1);
+        assert_eq!(after_first.current.as_deref(), Some(first_id.as_str()));
+
+        // 同账户重登：原地更新凭证并保留原 id，不产生重复项。
+        let refreshed = Account::external(
+            &server,
+            "me@example.com",
+            "t2".into(),
+            "c2".into(),
+            &profile,
+        );
+        let (second_id, after_second) = upsert_account_locked(&temp.1, refreshed).unwrap();
+        assert_eq!(second_id, first_id);
+        assert_eq!(after_second.list.len(), 1);
+        match &after_second.list[0].login {
+            Login::External { access_token, .. } => assert_eq!(access_token, "t2"),
+            other => panic!("{other:?}"),
+        }
+
+        // 并发插入同一离线账户：最终只保留一条，不出现重复。
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let root = temp.1.clone();
+                scope.spawn(move || {
+                    upsert_account_locked(&root, Account::offline("SharedPlayer")).unwrap();
+                });
+            }
+        });
+        let loaded = Accounts::load(&temp.1);
+        let matches = loaded
+            .list
+            .iter()
+            .filter(|a| a.name.eq_ignore_ascii_case("SharedPlayer"))
+            .count();
+        assert_eq!(matches, 1);
     }
 }

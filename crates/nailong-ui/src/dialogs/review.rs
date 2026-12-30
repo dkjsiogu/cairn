@@ -14,6 +14,7 @@ impl App {
         let modal_id = egui::Id::unique("install_review_modal");
         let enter = transition::modal_enter(ctx, modal_id);
         let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .backdrop_color(t::veil(enter))
             .frame(elevated_modal_frame())
             .show(ctx, |ui| {
@@ -152,7 +153,21 @@ impl App {
                             for dependency in &review.dependencies {
                                 ui.horizontal(|ui| {
                                     if dependency.required {
-                                        tag_fill(ui, "必需", t::accent(), t::tint(t::warn(), 0.14));
+                                        egui::Frame::new()
+                                            .fill(t::tint(t::accent(), 0.14))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                t::tint(t::accent(), 0.48),
+                                            ))
+                                            .corner_radius(motion::R)
+                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("必需")
+                                                        .size(13.0)
+                                                        .color(t::accent()),
+                                                );
+                                            });
                                     } else {
                                         tag_fill(ui, "可选", t::sub(), t::wash());
                                     }

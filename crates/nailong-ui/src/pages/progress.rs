@@ -57,6 +57,7 @@ impl App {
                 .join(" · ")
         };
         let data = rings::Data {
+            version_key: transition::hash_u64(&"progress"),
             state: rings::State::Installing,
             fraction: if indeterminate { 0.0 } else { shown },
             missing: 0,

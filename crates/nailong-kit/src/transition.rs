@@ -48,30 +48,30 @@ pub struct Spec {
 impl Spec {
     /// 一级侧栏切页（纵向耦合滑行，柔和从容）。
     pub const PAGE_VERTICAL: Self = Self {
-        duration: 0.26,
-        enter_dist: 34.0,
-        exit_dist: 22.0,
+        duration: 0.22,
+        enter_dist: 18.0,
+        exit_dist: 11.0,
     };
 
     /// 模块内钻取与返回（如 版本↔安装、已安装↔发现↔详情，横向推拉）。
     pub const PAGE_HORIZONTAL: Self = Self {
-        duration: 0.27,
-        enter_dist: 46.0,
-        exit_dist: 26.0,
+        duration: 0.23,
+        enter_dist: 24.0,
+        exit_dist: 14.0,
     };
 
     /// 页内右侧详情或子分栏切换（轻巧柔和，不喧宾夺主）。
     pub const SUB_PANE: Self = Self {
-        duration: 0.20,
-        enter_dist: 18.0,
-        exit_dist: 12.0,
+        duration: 0.18,
+        enter_dist: 11.0,
+        exit_dist: 7.0,
     };
 
     /// 页内横向子标签切换（Mod/资源包/光影、截图总览/时间/地点/人物）。
     pub const SUB_TAB: Self = Self {
-        duration: 0.21,
-        enter_dist: 24.0,
-        exit_dist: 14.0,
+        duration: 0.19,
+        enter_dist: 14.0,
+        exit_dist: 8.0,
     };
 }
 
@@ -135,14 +135,14 @@ pub fn run_region<F>(
         } else {
             let t = raw_t.clamp(0.0, 1.0);
             ctx.request_repaint();
-            let enter_pos = motion::ease_out_cubic(t);
-            let exit_pos = motion::ease_out_cubic(t);
+            let enter_pos = motion::ease_out_quart(t);
+            let exit_pos = motion::ease_out_quart(t);
             let enter_offset = tr.dir * (tr.enter_dist * (1.0 - enter_pos));
             let exit_offset = -tr.dir * (tr.exit_dist * exit_pos);
-            // 错峰交叉淡变（Shared-Axis）：旧页在前 44% 迅速清空，新页从 14% 柔和显现到 76% 满透，
+            // 错峰交叉淡变（Shared-Axis）：旧页在前 40% 迅速清空，新页从 6% 柔和显现到 72% 满透，
             // 避免两页文字大面积重影打架，同时保持全程亮度连贯无黑屏闪断。
-            let exit_alpha = 1.0 - motion::ease_in_out_cubic((t / 0.44).clamp(0.0, 1.0));
-            let enter_alpha = motion::ease_out_cubic(((t - 0.12) / 0.64).clamp(0.0, 1.0));
+            let exit_alpha = 1.0 - motion::ease_in_out_cubic((t / 0.40).clamp(0.0, 1.0));
+            let enter_alpha = motion::ease_out_quart(((t - 0.06) / 0.66).clamp(0.0, 1.0));
             Some((
                 Arc::clone(&tr.outgoing),
                 exit_offset,
@@ -153,7 +153,8 @@ pub fn run_region<F>(
         }
     });
 
-    // 1) 若处于转场中，先把退出页面画在底层（平移 + 淡出 + 严格裁切在 stage_rect 内）。
+    // 1) 记录整个舞台（含退出层 + 新进入层）起点，保证急速连点切页时快照保留完整可见合成画面。
+    let stage_start = ctx.graphics(|g| g.get(layer_id).map_or(0, |l| l.next_idx().0));
     if let Some((ref outgoing, exit_offset, exit_alpha, _, _)) = active_params
         && exit_alpha > 0.005
     {
@@ -171,9 +172,10 @@ pub fn run_region<F>(
         });
     }
 
-    // 2) 新页面始终在最终的 stage_rect 原位排版，彻底避免布局跳动或面板重排。
+    // 2) 新页面始终在最终的 stage_rect 原位排版，并按 `key` 隔离自动控件 ID 命名空间：
+    //    彻底消灭切换首帧（frame 0）因复用旧页面同序 ID 而导致的点击穿透！
     let enter_start = ctx.graphics(|g| g.get(layer_id).map_or(0, |l| l.next_idx().0));
-    render(ui);
+    ui.push_id(key_hash, |ui| render(ui));
     let enter_end = ctx.graphics(|g| g.get(layer_id).map_or(0, |l| l.next_idx().0));
 
     // 3) 若处于转场中，对刚画出的新页面图形原地施加滑入偏移与统一淡入。
@@ -195,39 +197,38 @@ pub fn run_region<F>(
         });
     }
 
-    // 转场中新页面已经在最终位置接收点击，但画面上还是旧页面、新页面几乎看不见：
-    // 在舞台上盖一层透明的点击区，转场结束前点了也不算，免得点到看不见的按钮。
-    if active_params.is_some() {
-        ui.interact(
+    // 仅在新页面仍半透明（enter_alpha < 0.55）时拦截点击，绝不阻断滚轮与拖拽，也不误闪手形光标。
+    if active_params
+        .as_ref()
+        .is_some_and(|(_, _, _, _, enter_alpha)| *enter_alpha < 0.55)
+    {
+        let block = ui.interact(
             stage_rect,
             id.with("transition_input_block"),
-            egui::Sense::click_and_drag(),
+            egui::Sense::click(),
         );
+        motion::mark_no_pointer_cursor(&ctx, block.id);
     }
 
-    // 4) 记录当前可见的新画面快照，供下一次切换时平滑接续。
-    //    在极早期（第 0 帧 enter_alpha 接近 0）保留上一帧有效快照，防止极速双击抓到空白帧。
-    let should_snapshot = match active_params {
-        None => true,
-        Some((_, _, _, _, enter_alpha)) => enter_alpha > 0.35,
+    // 4) 记录当前可见的完整合成画面快照：转场中从 stage_start 到 enter_end，避免急速连点丢掉退出层。
+    let snap_from = if active_params.is_some() {
+        stage_start
+    } else {
+        enter_start
     };
-    let next_shapes = if should_snapshot {
+    let next_shapes = {
         let captured = ctx.graphics(|g| {
             g.get(layer_id)
                 .map(|list| {
                     list.all_entries()
-                        .skip(enter_start)
-                        .take(enter_end.saturating_sub(enter_start))
+                        .skip(snap_from)
+                        .take(enter_end.saturating_sub(snap_from))
                         .cloned()
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
         });
         Arc::new(captured)
-    } else {
-        mem.as_ref()
-            .map(|m| Arc::clone(&m.last_shapes))
-            .unwrap_or_default()
     };
 
     let active_keep = mem.and_then(|m| m.active);
@@ -253,10 +254,21 @@ pub fn run_region<F>(
 struct ModalEntry {
     last_frame: u64,
     opened_at: f64,
+    opened_from: f32,
+    opened_from_slide: f32,
     closing_at: Option<f64>,
+    closing_from_alpha: f32,
+    closing_from_slide: f32,
+    last_alpha: f32,
+    last_slide: f32,
     veil_scale: f32,
     shapes: Arc<Vec<egui::epaint::ClippedShape>>,
 }
+
+const MODAL_OPEN_DURATION: f64 = 0.18;
+const MODAL_CLOSE_DURATION: f64 = 0.15;
+const MODAL_OPEN_SLIDE: f32 = 9.0;
+const MODAL_CLOSE_SLIDE: f32 = 6.0;
 
 #[derive(Clone, Default)]
 struct ModalRegistry {
@@ -268,7 +280,7 @@ fn modal_registry_id() -> egui::Id {
 }
 
 /// 获取弹窗打开进度（0..=1，用于设定遮罩透明度）。
-/// 第 0 帧返回 0.0，配合 `finish_modal` 实现丝滑连续的打开过程。
+/// 无论打开中途关闭还是关闭中途重开，均从当前真实 `(last_alpha, last_slide)` 连续衔接，零跳变。
 pub fn modal_enter(ctx: &egui::Context, modal_id: egui::Id) -> f32 {
     if motion::reduced() {
         return 1.0;
@@ -278,31 +290,52 @@ pub fn modal_enter(ctx: &egui::Context, modal_id: egui::Id) -> f32 {
     let mut reg = ctx
         .data(|d| d.get_temp::<ModalRegistry>(modal_registry_id()))
         .unwrap_or_default();
-    let opened_at = match reg.entries.get(&modal_id) {
+    let (opened_at, opened_from, opened_from_slide) = match reg.entries.get(&modal_id) {
         Some(entry)
             if entry.closing_at.is_none() && frame <= entry.last_frame.saturating_add(2) =>
         {
-            entry.opened_at
+            (entry.opened_at, entry.opened_from, entry.opened_from_slide)
         }
-        _ => now,
+        Some(entry) if entry.closing_at.is_some() => {
+            let closing_at = entry.closing_at.unwrap_or(now);
+            let close_raw = (((now - closing_at) / MODAL_CLOSE_DURATION) as f32).clamp(0.0, 1.0);
+            let eased = motion::ease_out_quart(close_raw);
+            let cur_alpha = (entry.closing_from_alpha * (1.0 - eased)).clamp(0.0, 1.0);
+            let cur_slide = entry.closing_from_slide + eased * MODAL_CLOSE_SLIDE;
+            (now, cur_alpha, cur_slide)
+        }
+        _ => (now, 0.0, MODAL_OPEN_SLIDE),
     };
+    let raw = (((now - opened_at) / MODAL_OPEN_DURATION) as f32).clamp(0.0, 1.0);
+    let eased = motion::ease_out_quart(raw);
+    let alpha = egui::lerp(opened_from..=1.0, eased).clamp(0.0, 1.0);
+    let slide = egui::lerp(opened_from_slide..=0.0, eased);
     let entry = reg.entries.entry(modal_id).or_insert_with(|| ModalEntry {
         last_frame: frame,
         opened_at,
+        opened_from,
+        opened_from_slide,
         closing_at: None,
+        closing_from_alpha: alpha,
+        closing_from_slide: slide,
+        last_alpha: alpha,
+        last_slide: slide,
         veil_scale: 1.0,
         shapes: Arc::new(Vec::new()),
     });
     entry.opened_at = opened_at;
+    entry.opened_from = opened_from;
+    entry.opened_from_slide = opened_from_slide;
     entry.closing_at = None;
     entry.last_frame = frame;
+    entry.last_alpha = alpha;
+    entry.last_slide = slide;
     ctx.data_mut(|d| d.insert_temp(modal_registry_id(), reg));
 
-    let raw = (((now - opened_at) / 0.20) as f32).clamp(0.0, 1.0);
     if raw < 1.0 {
         ctx.request_repaint();
     }
-    motion::ease_out_cubic(raw)
+    alpha
 }
 
 /// 在 `egui::Modal::show`（或 `egui::Area::show`）之后调用：
@@ -331,17 +364,27 @@ pub fn finish_modal(
     let mut reg = ctx
         .data(|d| d.get_temp::<ModalRegistry>(modal_registry_id()))
         .unwrap_or_default();
+    let mut slide_y = (1.0 - enter) * MODAL_OPEN_SLIDE;
     if let Some(entry) = reg.entries.get_mut(&modal_id) {
         entry.last_frame = frame;
         entry.veil_scale = if has_backdrop { veil_scale } else { 0.0 };
         if !snapshot.is_empty() {
             entry.shapes = Arc::new(snapshot);
         }
+        let span = 1.0 - entry.opened_from;
+        let t = if span > 0.001 {
+            ((enter - entry.opened_from) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        slide_y = egui::lerp(entry.opened_from_slide..=0.0, t);
+        entry.last_alpha = enter;
+        entry.last_slide = slide_y;
     }
     ctx.data_mut(|d| d.insert_temp(modal_registry_id(), reg));
 
-    if enter < 0.999 {
-        let slide = egui::vec2(0.0, (1.0 - enter) * 14.0);
+    if enter < 0.999 || slide_y.abs() > 0.05 {
+        let slide = egui::vec2(0.0, slide_y);
         ctx.graphics_mut(|g| {
             if let Some(list) = g.get_mut(layer_id) {
                 let end = list.next_idx().0;
@@ -361,7 +404,7 @@ pub fn finish_modal(
     }
 }
 
-/// 每帧在全部弹窗绘制完毕后调用一次：自动为刚关闭的弹窗播放 140ms 柔和淡出回落动效。
+/// 每帧在全部弹窗绘制完毕后调用一次：自动为刚关闭的弹窗播放 150ms 柔和淡出回落动效。
 pub fn paint_closing_modals(ctx: &egui::Context) {
     if motion::reduced() {
         return;
@@ -387,10 +430,12 @@ pub fn paint_closing_modals(ctx: &egui::Context) {
         if entry.last_frame == frame {
             continue;
         }
-        // 刚刚关闭：这一帧没有画，但上一帧还在屏幕上。
+        // 刚刚关闭：冻结上一帧真实可见的 (last_alpha, last_slide)，中途按 Esc 绝不跳回 1.0。
         let closing_at = match entry.closing_at {
             Some(at) => at,
             None if frame <= entry.last_frame.saturating_add(2) && !entry.shapes.is_empty() => {
+                entry.closing_from_alpha = entry.last_alpha.clamp(0.0, 1.0);
+                entry.closing_from_slide = entry.last_slide;
                 entry.closing_at = Some(now);
                 now
             }
@@ -399,15 +444,18 @@ pub fn paint_closing_modals(ctx: &egui::Context) {
                 continue;
             }
         };
-        let raw = ((now - closing_at) / 0.17) as f32;
+        let raw = ((now - closing_at) / MODAL_CLOSE_DURATION) as f32;
         if raw >= 1.0 {
             remove.push(id);
             continue;
         }
         need_repaint = true;
-        let eased = motion::ease_out_cubic(raw.clamp(0.0, 1.0));
-        let alpha = (1.0 - eased).clamp(0.0, 1.0);
-        let slide = egui::vec2(0.0, eased * 10.0);
+        let eased = motion::ease_out_quart(raw.clamp(0.0, 1.0));
+        let alpha = (entry.closing_from_alpha * (1.0 - eased)).clamp(0.0, 1.0);
+        let slide_y = entry.closing_from_slide + eased * MODAL_CLOSE_SLIDE;
+        entry.last_alpha = alpha;
+        entry.last_slide = slide_y;
+        let slide = egui::vec2(0.0, slide_y);
 
         ctx.graphics_mut(|g| {
             let list = g.entry(ghost_layer);
@@ -564,4 +612,275 @@ pub fn hash_u64(value: &impl Hash) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_fast_helpers_cover_text_vec_rect_and_noop() {
+        let ctx = egui::Context::default();
+        let mut galley_opt = None;
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            galley_opt = Some(ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    "Cairn".to_string(),
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::WHITE,
+                )
+            }));
+        });
+        full.textures_delta.clear();
+        let galley = galley_opt.unwrap();
+        let delta = egui::vec2(10.0, -5.0);
+
+        // Noop
+        let mut noop = egui::Shape::Noop;
+        translate_shape_fast(&mut noop, delta);
+        fade_shape_fast(&mut noop, 0.5);
+        assert!(matches!(noop, egui::Shape::Noop));
+
+        // Text
+        let mut text = egui::Shape::Text(egui::epaint::TextShape::new(
+            egui::pos2(2.0, 8.0),
+            Arc::clone(&galley),
+            egui::Color32::WHITE,
+        ));
+        translate_shape_fast(&mut text, delta);
+        fade_shape_fast(&mut text, 0.4);
+        match &text {
+            egui::Shape::Text(t) => {
+                assert_eq!(t.pos, egui::pos2(12.0, 3.0));
+                assert!((t.opacity_factor - 0.4).abs() < 1e-4);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        // Rect
+        let rect_orig = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(40.0, 20.0));
+        let mut rect = egui::Shape::rect_filled(rect_orig, 4.0, egui::Color32::WHITE);
+        translate_shape_fast(&mut rect, delta);
+        fade_shape_fast(&mut rect, 0.5);
+        match &rect {
+            egui::Shape::Rect(r) => {
+                assert_eq!(r.rect, rect_orig.translate(delta));
+                assert!(r.fill.a() < 255 && r.fill.a() > 0);
+            }
+            other => panic!("expected Rect, got {other:?}"),
+        }
+
+        // Vec containing Text + Rect + Noop
+        let mut group = egui::Shape::Vec(vec![
+            egui::Shape::Noop,
+            egui::Shape::Text(egui::epaint::TextShape::new(
+                egui::pos2(1.0, 1.0),
+                galley,
+                egui::Color32::WHITE,
+            )),
+            egui::Shape::rect_filled(rect_orig, 2.0, egui::Color32::WHITE),
+        ]);
+        translate_shape_fast(&mut group, delta);
+        fade_shape_fast(&mut group, 0.5);
+        match &group {
+            egui::Shape::Vec(items) => {
+                assert!(matches!(items[0], egui::Shape::Noop));
+                match &items[1] {
+                    egui::Shape::Text(t) => {
+                        assert_eq!(t.pos, egui::pos2(11.0, -4.0));
+                        assert!((t.opacity_factor - 0.5).abs() < 1e-4);
+                    }
+                    other => panic!("expected Text in Vec, got {other:?}"),
+                }
+                match &items[2] {
+                    egui::Shape::Rect(r) => {
+                        assert_eq!(r.rect, rect_orig.translate(delta));
+                        assert!(r.fill.a() < 255);
+                    }
+                    other => panic!("expected Rect in Vec, got {other:?}"),
+                }
+            }
+            other => panic!("expected Vec, got {other:?}"),
+        }
+
+        // 极低透明度自动收敛为 Noop。
+        fade_shape_fast(&mut rect, 0.001);
+        assert!(matches!(rect, egui::Shape::Noop));
+    }
+
+    #[test]
+    fn reopening_closing_modal_continues_from_residual_alpha() {
+        let _lock = motion::test_motion_lock();
+        motion::set_reduced(false);
+        let ctx = egui::Context::default();
+        let modal_id = egui::Id::unique("test_modal_reopen");
+        let layer_id = egui::LayerId::new(egui::Order::Foreground, modal_id);
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 80.0));
+        let run = |time: f64, f: &mut dyn FnMut(&egui::Context)| {
+            let raw = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| f(ui.ctx()));
+            full.textures_delta.clear();
+        };
+        // 打开并稳住。
+        for step in 0..=4 {
+            let t = 1.0 + step as f64 * 0.06;
+            run(t, &mut |ctx| {
+                let enter = modal_enter(ctx, modal_id);
+                ctx.layer_painter(layer_id)
+                    .rect_filled(rect, 4.0, egui::Color32::WHITE);
+                finish_modal(ctx, modal_id, layer_id, enter, 0.0, false);
+            });
+        }
+        // 关闭 1 帧进入淡出。
+        run(1.30, &mut |ctx| {
+            paint_closing_modals(ctx);
+        });
+        // 淡出中途（45ms 后）立即重开：起始 alpha 必须大于 0（从残余衔接）。
+        let mut reopened = 0.0;
+        run(1.345, &mut |ctx| {
+            reopened = modal_enter(ctx, modal_id);
+        });
+        assert!(reopened > 0.1 && reopened < 0.9, "reopened={reopened}");
+
+        // 打开中途（50ms，未满 1.0）立刻关闭：closing_from_alpha 与 last_alpha 不得跳回 1.0。
+        let mid_id = egui::Id::unique("test_modal_mid_close");
+        let mid_layer = egui::LayerId::new(egui::Order::Foreground, mid_id);
+        let mut mid_enter = 0.0;
+        run(2.0, &mut |ctx| {
+            mid_enter = modal_enter(ctx, mid_id);
+            ctx.layer_painter(mid_layer)
+                .rect_filled(rect, 4.0, egui::Color32::WHITE);
+            finish_modal(ctx, mid_id, mid_layer, mid_enter, 0.0, false);
+        });
+        run(2.035, &mut |ctx| {
+            mid_enter = modal_enter(ctx, mid_id);
+            ctx.layer_painter(mid_layer)
+                .rect_filled(rect, 4.0, egui::Color32::WHITE);
+            finish_modal(ctx, mid_id, mid_layer, mid_enter, 0.0, false);
+        });
+        assert!(mid_enter > 0.1 && mid_enter < 0.95, "mid_enter={mid_enter}");
+        run(2.051, &mut |ctx| {
+            paint_closing_modals(ctx);
+            let reg = ctx
+                .data(|d| d.get_temp::<ModalRegistry>(modal_registry_id()))
+                .unwrap();
+            let entry = &reg.entries[&mid_id];
+            assert!(
+                (entry.closing_from_alpha - mid_enter).abs() < 1e-4,
+                "closing jumped: from={} vs mid_enter={}",
+                entry.closing_from_alpha,
+                mid_enter
+            );
+            assert!(entry.last_alpha <= mid_enter);
+        });
+    }
+
+    #[test]
+    fn region_transition_blocks_stage_clicks_without_affecting_sidebar_or_scroll() {
+        let _lock = motion::test_motion_lock();
+        motion::set_reduced(false);
+        let ctx = egui::Context::default();
+        let region_id = egui::Id::unique("test_region_click_guard");
+        let stage = egui::Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(600.0, 400.0));
+        let btn_rect = egui::Rect::from_min_size(egui::pos2(240.0, 40.0), egui::vec2(120.0, 32.0));
+        let sidebar_rect =
+            egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(140.0, 32.0));
+
+        let run_frame =
+            |time: f64, key: u64, events: Vec<egui::Event>| -> (bool, bool, egui::Vec2) {
+                let mut stage_clicked = false;
+                let mut sidebar_clicked = false;
+                let mut scroll = egui::Vec2::ZERO;
+                let raw = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(800.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut full = ctx.run_ui(raw, |ui| {
+                    sidebar_clicked = ui.put(sidebar_rect, egui::Button::new("Side")).clicked();
+                    scroll = ui.input(|i| i.smooth_scroll_delta);
+                    run_region(
+                        ui,
+                        region_id,
+                        key,
+                        stage,
+                        |_, _| (egui::vec2(0.0, 1.0), Spec::PAGE_VERTICAL),
+                        |ui| {
+                            let resp = ui.allocate_rect(btn_rect, egui::Sense::click());
+                            ui.painter()
+                                .rect_filled(btn_rect, 4.0, egui::Color32::WHITE);
+                            if key == 2 {
+                                stage_clicked = resp.clicked();
+                            }
+                        },
+                    );
+                });
+                full.textures_delta.clear();
+                (stage_clicked, sidebar_clicked, scroll)
+            };
+
+        let click_at = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // 第 0 帧渲染旧页 (key=1)。
+        let _ = run_frame(1.0, 1, vec![]);
+        // 切换帧 (key=2, enter_alpha=0)：点击舞台内新按钮不应触发。
+        let (st0, _, _) = run_frame(1.016, 2, click_at(btn_rect.center()));
+        assert!(!st0, "切换首帧舞台内按钮不得误触发点击");
+        // 转场中 (enter_alpha < 0.55)：舞台点击被拦截，侧栏点击与滚轮保持畅通。
+        let (st1, side1, _) = run_frame(1.032, 2, click_at(btn_rect.center()));
+        assert!(!st1, "enter_alpha < 0.55 时舞台内点击应被拦截");
+        assert!(!side1);
+        let (_, side2, scroll) = run_frame(
+            1.048,
+            2,
+            vec![
+                egui::Event::PointerMoved(stage.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -32.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(sidebar_rect.center()),
+                egui::Event::PointerButton {
+                    pos: sidebar_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: sidebar_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(side2, "转场期间侧栏点击不得被拦截");
+        assert!(scroll.y < 0.0, "转场期间滚轮不得被阻断: {scroll:?}");
+    }
 }

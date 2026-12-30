@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 相对游戏目录。游戏以游戏目录为工作目录启动，相对路径里没有盘符的冒号，
 /// 不会和 `-Xlog` 自己的分隔符冲突。
@@ -23,6 +23,8 @@ pub const GC_LOG: &str = "logs/cairn-gc.log";
 const STORE: &str = "learned.json";
 /// 每个版本只记最近几局。
 const KEEP: usize = 5;
+/// 超过 24 小时的陈旧会话 GC 日志在准备新会话时自动清理。
+const STALE_GC_LOG_AGE: Duration = Duration::from_secs(24 * 3600);
 /// 启动后这么久之内的回收不算存活数据：那时在加载 Mod 和资源，还没进世界，
 /// 元数据触发的混合回收会量出一个偏小的数。
 const SETTLE_SECS: f64 = 180.0;
@@ -48,22 +50,95 @@ struct Record {
     sessions: Vec<Session>,
 }
 
+/// 会话级 GC 日志相对路径（不含盘符冒号，不会和 `-Xlog` 分隔符冲突）。
+pub fn gc_log_rel(session_tag: Option<&str>) -> String {
+    match session_tag {
+        Some(tag) => format!("logs/cairn-gc-{}.log", crate::lock::safe_segment(tag)),
+        None => GC_LOG.to_string(),
+    }
+}
+
 /// `-Xlog` 从 Java 9 开始才有，而且是 HotSpot 的写法；Java 8 和 OpenJ9 只按公式算。
 pub fn jvm_arg(java: &JavaRuntime) -> Option<String> {
+    jvm_arg_for(java, None)
+}
+
+/// 按会话生成独立的 `-Xlog:gc` 参数；`session_tag` 为 `None` 时沿用默认单文件。
+pub fn jvm_arg_for(java: &JavaRuntime, session_tag: Option<&str>) -> Option<String> {
     let openj9 = java.vendor.as_deref().is_some_and(|vendor| {
         let vendor = vendor.to_ascii_lowercase();
         vendor.contains("openj9") || vendor.contains("ibm") || vendor.contains("semeru")
     });
-    (java.major >= 9 && !openj9).then(|| format!("-Xlog:gc:file={GC_LOG}:uptime:filecount=0"))
+    let rel = gc_log_rel(session_tag);
+    (java.major >= 9 && !openj9).then(|| format!("-Xlog:gc:file={rel}:uptime:filecount=0"))
+}
+
+/// 每个会话 GC 日志对应的独立侧边锁路径。
+pub fn gc_lock_path(root: &Root, gc_abs_path: &Path) -> PathBuf {
+    root.cache().join("locks").join("gc").join(format!(
+        "{}.lock",
+        crate::lock::path_identity_key(gc_abs_path)
+    ))
 }
 
 /// 启动前：日志目录要先在，否则 JVM 打不开文件会直接拒绝启动。
 pub fn prepare(game_dir: &Path) {
-    let path = game_dir.join(GC_LOG);
+    prepare_for(game_dir, None);
+}
+
+/// 兼容旧签名：准备本会话的 GC 日志目录与文件，不跨会话清理（需清理请调 [`prepare_for_root`]）。
+pub fn prepare_for(game_dir: &Path, session_tag: Option<&str>) {
+    let path = game_dir.join(gc_log_rel(session_tag));
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 按会话准备 GC 日志目录并安全清理超 24 小时的陈旧 `cairn-gc-*.log`：
+/// 逐个文件尝试获取其自身 GC 侧边排他锁，拿到才删，绝不影响其他活跃会话。
+pub fn prepare_for_root(root: &Root, game_dir: &Path, session_tag: Option<&str>) {
+    let path = game_dir.join(gc_log_rel(session_tag));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&path);
+    if session_tag.is_some()
+        && let Some(logs_dir) = path.parent()
+    {
+        prune_stale_gc_logs(root, logs_dir, &path);
+    }
+}
+
+fn prune_stale_gc_logs(root: &Root, logs_dir: &Path, current: &Path) {
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("cairn-gc-") || !name.ends_with(".log") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > STALE_GC_LOG_AGE);
+        if old
+            && let Ok(Some(_guard)) =
+                crate::lock::try_acquire_exclusive_lease(&gc_lock_path(root, &path))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn now() -> u64 {
@@ -83,6 +158,10 @@ fn store_path(root: &Root) -> PathBuf {
     root.dir().join(STORE)
 }
 
+fn lock_path(root: &Root) -> PathBuf {
+    root.dir().join("learned.lock")
+}
+
 fn load_all(root: &Root) -> BTreeMap<String, Record> {
     std::fs::read(store_path(root))
         .ok()
@@ -90,23 +169,30 @@ fn load_all(root: &Root) -> BTreeMap<String, Record> {
         .unwrap_or_default()
 }
 
-/// 只看 `mods` 里启用的 jar：名字和大小。
+/// 只看 `mods` 里启用的 jar：名字、大小和纳秒修改时间，防止同秒内同名同大小替换误复用旧数据。
 pub fn fingerprint(game_dir: &Path) -> String {
-    let mut mods: Vec<(String, u64)> = std::fs::read_dir(game_dir.join("mods"))
+    let mut mods: Vec<(String, u64, u128)> = std::fs::read_dir(game_dir.join("mods"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            name.to_ascii_lowercase()
-                .ends_with(".jar")
-                .then(|| (name, entry.metadata().map(|m| m.len()).unwrap_or(0)))
+            if !name.to_ascii_lowercase().ends_with(".jar") {
+                return None;
+            }
+            let meta = entry.metadata().ok();
+            let size = meta.as_ref().map_or(0, |m| m.len());
+            let mtime_nanos = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Some((name, size, mtime_nanos))
         })
         .collect();
     mods.sort();
     let mut hash = Sha1::new();
-    for (name, size) in mods {
-        hash.update(format!("{name}:{size}\n"));
+    for (name, size, mtime_nanos) in mods {
+        hash.update(format!("{name}:{size}:{mtime_nanos}\n"));
     }
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -141,22 +227,44 @@ pub fn record(
     heap_mb: u32,
     collector: Collector,
 ) -> Option<Session> {
-    let text = std::fs::read_to_string(game_dir.join(GC_LOG)).ok()?;
+    record_for(root, profile, game_dir, None, heap_mb, collector, false)
+}
+
+/// 按会话读取并记录 GC 日志；在 `learned.lock` 下执行 reload-merge-atomic-save。
+/// 正常退出（`keep_file == false`）读完顺手删除该会话的临时 GC 日志；崩溃时保留以备排查。
+pub fn record_for(
+    root: &Root,
+    profile: &str,
+    game_dir: &Path,
+    session_tag: Option<&str>,
+    heap_mb: u32,
+    collector: Collector,
+    keep_file: bool,
+) -> Option<Session> {
+    let log_file = game_dir.join(gc_log_rel(session_tag));
+    let text = std::fs::read_to_string(&log_file).ok()?;
+    if !keep_file {
+        let _ = std::fs::remove_file(&log_file);
+    }
     let session = session_from_log(&text, heap_mb, collector)?;
-    let mut all = load_all(root);
     let print = fingerprint(game_dir);
-    let record = all.entry(key(profile, game_dir)).or_default();
-    if record.fingerprint != print {
-        record.fingerprint = print;
-        record.sessions.clear();
-    }
-    record.sessions.push(session.clone());
-    let excess = record.sessions.len().saturating_sub(KEEP);
-    record.sessions.drain(..excess);
-    let path = store_path(root);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
-        let _ = std::fs::write(path, bytes);
-    }
+    let entry_key = key(profile, game_dir);
+    let _ = crate::lock::with_file_lock(&lock_path(root), || {
+        let mut all = load_all(root);
+        let record = all.entry(entry_key).or_default();
+        if record.fingerprint != print {
+            record.fingerprint = print;
+            record.sessions.clear();
+        }
+        record.sessions.push(session.clone());
+        let excess = record.sessions.len().saturating_sub(KEEP);
+        record.sessions.drain(..excess);
+        let path = store_path(root);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
+            crate::paths::write_atomic(&path, &bytes)?;
+        }
+        Ok(())
+    });
     Some(session)
 }
 
@@ -276,6 +384,106 @@ mod tests {
         assert!(load(&root, "other", &game).is_none());
         std::fs::write(game.join("mods/b.jar"), b"b").unwrap();
         assert!(load(&root, "pack", &game).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_gc_log_has_no_colon_and_preserves_other_sessions() {
+        let rel = gc_log_rel(Some("s1:2026/01"));
+        assert!(!rel.contains(':'), "{rel}");
+        assert!(rel.starts_with("logs/cairn-gc-"));
+        assert!(rel.ends_with(".log"));
+        assert_eq!(gc_log_rel(None), GC_LOG);
+
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("nailong-learned-gc-{n}"));
+        let root = Root::new(base.join("data"));
+        let game = base.join("game");
+        std::fs::create_dir_all(game.join("logs")).unwrap();
+        let other = game.join(gc_log_rel(Some("other")));
+        let stale = game.join("logs/cairn-gc-old.log");
+        let stale_held = game.join("logs/cairn-gc-active-old.log");
+        std::fs::write(&other, "alive").unwrap();
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::write(&stale_held, "old-but-active").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(26 * 3600);
+        for p in [&stale, &stale_held] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        // 即使有另一会话持有 GC 侧边共享锁，也不得删它；但无锁陈旧 GC 日志必须被正常清理。
+        let _active_gc_lease =
+            crate::lock::try_acquire_shared_lease(&gc_lock_path(&root, &stale_held))
+                .unwrap()
+                .unwrap();
+        prepare_for_root(&root, &game, Some("mine"));
+        assert!(other.is_file(), "不能删其他活跃会话的 GC 日志");
+        assert!(stale_held.is_file(), "持有侧边锁的陈旧 GC 日志绝不能删");
+        assert!(!stale.exists(), "无锁超 24 小时的陈旧 GC 日志应被清理");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_record_for_preserves_all_entries_and_mtime_invalidates_fingerprint() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("nailong-learned-conc-{n}"));
+        let root = Root::new(base.join("data"));
+        std::fs::create_dir_all(root.dir()).unwrap();
+        let game = base.join("game");
+        std::fs::create_dir_all(game.join("mods")).unwrap();
+        let jar = game.join("mods/same.jar");
+        std::fs::write(&jar, b"1234").unwrap();
+        let fp1 = fingerprint(&game);
+        let later = SystemTime::now() + Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&jar)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let fp2 = fingerprint(&game);
+        assert_ne!(fp1, fp2, "同名同大小但修改时间变了应使指纹失效");
+
+        let log_text = "[900.000s] GC(9) Pause Young (Mixed) (G1 Evacuation Pause) 2500M->1500M(4096M) 9.000ms";
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let root = root.clone();
+                let game = game.clone();
+                scope.spawn(move || {
+                    let tag = format!("s{i}");
+                    let profile = format!("pack-{i}");
+                    prepare_for(&game, Some(&tag));
+                    let path = game.join(gc_log_rel(Some(&tag)));
+                    std::fs::write(&path, log_text).unwrap();
+                    let keep = i == 0;
+                    record_for(
+                        &root,
+                        &profile,
+                        &game,
+                        Some(&tag),
+                        4096,
+                        Collector::G1,
+                        keep,
+                    )
+                    .unwrap();
+                    assert_eq!(path.exists(), keep, "keep_file={keep}");
+                });
+            }
+        });
+        for i in 0..8 {
+            let loaded = load(&root, &format!("pack-{i}"), &game).unwrap();
+            assert_eq!(loaded.live_mb, Some(1500), "pack-{i} 丢失记录");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

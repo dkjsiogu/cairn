@@ -34,19 +34,7 @@ impl App {
         }
         drop(icon_done);
         let mut app = Self {
-            play: PlayState {
-                tuning_cache: HashMap::new(),
-                versions: BTreeMap::new(),
-                last: None,
-                sessions: Vec::new(),
-                stop_pending: Vec::new(),
-                stop_confirm: None,
-                stats: nailong_core::played::load(&root),
-                recovery: None,
-                recovery_open: false,
-                minimized: false,
-                launch_after_java: None,
-            },
+            play: PlayState::new(&root),
             env: Env {
                 javas,
                 extra_javas: Vec::new(),
@@ -55,13 +43,7 @@ impl App {
                 machine: tuning::Machine::detect(),
                 bench: None,
             },
-            home: HomeState {
-                cache: None,
-                scan: None,
-                verified: None,
-                quick_play: HashMap::new(),
-                switch_query: String::new(),
-            },
+            home: HomeState::default(),
             selected: prefs.selected.clone(),
             prefs,
             ctx: ctx.clone(),
@@ -108,6 +90,12 @@ impl App {
                 error: None,
                 backup: backup_cfg,
                 auto_backup_running: false,
+                pending_backup_rows: VecDeque::new(),
+                backup_retry_after: None,
+                backup_in_flight_row: None,
+                backup_failures: HashMap::new(),
+                global_backup_next_at: None,
+                global_backup_failures: 0,
             },
             content: ContentState {
                 row: None,
@@ -180,7 +168,9 @@ impl App {
             progress_seen: None,
             cleanup: Default::default(),
             window_focused: true,
+            sidebar_running_open: false,
             busy: None,
+            busy_row: None,
             cancel_requested: false,
             activity: None,
             update: UpdateState::default(),
@@ -359,11 +349,21 @@ impl App {
                 }
                 "log" => {
                     if let Some(row) = row {
-                        app.play.last = Some(log::LastLaunch {
+                        let sid = app.play.alloc_session_id();
+                        app.play.push_record(log::LaunchRecord {
+                            session_id: Some(sid),
+                            row_id: row.id.clone(),
                             label: row.label.clone(),
+                            player: crate::play::SessionPlayer::offline_fallback(
+                                &app.prefs.username,
+                            ),
                             log: launch::log_path(&app.root, &row.profile),
                             game_dir: row.game_dir.clone(),
                             started: std::time::SystemTime::now() - Duration::from_secs(180),
+                            ended: Some(std::time::SystemTime::now() - Duration::from_secs(5)),
+                            pid: None,
+                            crash_report: None,
+                            missing_mod: None,
                             outcome: log::Outcome::Exited(1),
                         });
                         app.error =
@@ -381,15 +381,23 @@ impl App {
                 "running" | "running-versions" | "stop" => {
                     if let Some(row) = &row {
                         app.selected = Some(row.id.clone());
-                        app.play.sessions.push(crate::play::Session::debug(row));
+                        let sid = app.play.alloc_session_id();
+                        let p1 = crate::play::SessionPlayer::offline_fallback(&app.prefs.username);
+                        app.play
+                            .sessions
+                            .push(crate::play::Session::debug(sid, row, p1));
                         if let Some(other) = app.rows.iter().find(|other| other.id != row.id) {
-                            app.play.sessions.push(crate::play::Session::debug(other));
+                            let sid2 = app.play.alloc_session_id();
+                            let p2 = crate::play::SessionPlayer::offline_fallback("Alex");
+                            app.play
+                                .sessions
+                                .push(crate::play::Session::debug(sid2, other, p2));
                         }
                         if screen == "running-versions" {
                             app.page = Page::Versions;
                         }
                         if screen == "stop" {
-                            app.play.stop_confirm = Some(row.id.clone());
+                            app.play.stop_confirm = Some(sid);
                         }
                     }
                 }
@@ -621,6 +629,10 @@ impl App {
     pub(crate) fn go(&mut self, page: Page) {
         self.page = page;
         self.progress_open = false;
+        self.home.multi_open = false;
+        self.home.switch_open = false;
+        self.home.temp_offline_open = false;
+        self.sidebar_running_open = false;
     }
 
     /// 现在不能改这个版本的原因；`None` 表示可以改。`row_id` 为 `None` 是问「能不能动整个数据目录」。
@@ -634,8 +646,22 @@ impl App {
             None => {}
         }
         match row_id {
-            Some(id) if self.is_running(id) => Some("游戏正在使用这个版本，退出游戏后再修改"),
-            None if self.any_game() => Some("游戏运行中，退出游戏后再试"),
+            Some(id)
+                if self.is_running(id)
+                    || self.row(id).is_some_and(|r| {
+                        self.has_active_row_lease_cached(&r.profile, &r.game_dir)
+                    }) =>
+            {
+                Some("游戏正在使用这个版本，退出游戏后再修改")
+            }
+            None if self.any_game()
+                || self
+                    .rows
+                    .iter()
+                    .any(|r| self.has_active_row_lease_cached(&r.profile, &r.game_dir)) =>
+            {
+                Some("游戏运行中，退出游戏后再试")
+            }
             _ => None,
         }
     }
@@ -673,6 +699,11 @@ impl App {
             || self.duplicate.is_some()
             || self.chunks.is_some()
             || self.play.recovery_open
+            || self.play.close_prompt
+            || self.play.stop_modal.is_some()
+            || self.home.multi_open
+            || self.home.switch_open
+            || self.sidebar_running_open
             || self
                 .gallery
                 .shots
@@ -951,11 +982,50 @@ impl App {
         let mut show_log = false;
         let mut copy = false;
         let mut recover = false;
+        let mut search_missing: Option<(String, String)> = None;
         let has_recovery = is_error && self.play.recovery.is_some();
-        let toast_w = (stage_rect.width() - 48.0).clamp(300.0, 620.0);
+        let missing_mod = if is_error && text.starts_with("游戏异常退出") {
+            self.play.missing_mod.clone()
+        } else {
+            None
+        };
+        let search_btn_label = missing_mod
+            .as_ref()
+            .map(|(_, mod_id)| format!("去搜「{mod_id}」"));
+        let font = egui::FontId::proportional(13.0);
+        let text_w = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, color).size().x);
+        let mut chrome_w = 72.0; // 左圆点 + 内边距 + 右侧 ×
+        if is_error {
+            chrome_w += 116.0; // 查看日志 + 复制
+        }
+        if has_recovery {
+            chrome_w += 78.0; // 退回改动
+        }
+        if let Some(label) = &search_btn_label {
+            let bw = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(label.clone(), egui::FontId::new(12.5, bold_family()), color)
+                    .size()
+                    .x
+            });
+            chrome_w += (bw + 24.0).max(52.0) + 6.0;
+        }
+        let max_toast_w = (stage_rect.width() - 48.0).clamp(220.0, 620.0);
+        let ideal_w = (text_w + chrome_w).clamp(220.0, max_toast_w);
+        let toast_w = motion::spring(ctx, egui::Id::unique("cairn_toast_w"), ideal_w, 380.0, 39.0)
+            .clamp(220.0, max_toast_w);
+        let text_state_id = egui::Id::unique("cairn_toast_text_state");
+        let text_ready_at = match ctx.data(|d| d.get_temp::<(String, f64)>(text_state_id)) {
+            Some((prev, at)) if prev == text => at,
+            _ => {
+                ctx.data_mut(|d| d.insert_temp(text_state_id, (text.clone(), now)));
+                now
+            }
+        };
+        let text_alpha = motion::fade_in_since(ctx, text_ready_at, 0.12);
         let toast_id = egui::Id::unique("cairn_message_toast");
         let enter = transition::modal_enter(ctx, toast_id);
         let area = egui::Area::new(toast_id)
+            .fade_in(false)
             .order(egui::Order::Middle)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(egui::pos2(
@@ -970,7 +1040,7 @@ impl App {
                     .shadow(t::modal_shadow())
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        ui.set_width(toast_w - 28.0);
+                        ui.set_width((toast_w - 28.0).max(160.0));
                         ui.horizontal(|ui| {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -998,6 +1068,14 @@ impl App {
                                             copy = true;
                                         }
                                     }
+                                    if let (Some(label), Some((row_id, mod_id))) =
+                                        (&search_btn_label, &missing_mod)
+                                        && small_accent(ui, label)
+                                            .on_hover_text("跳转到发现页搜索这个前置 Mod")
+                                            .clicked()
+                                    {
+                                        search_missing = Some((row_id.clone(), mod_id.clone()));
+                                    }
                                     if has_recovery && small_accent(ui, "退回改动").clicked() {
                                         recover = true;
                                     }
@@ -1008,16 +1086,18 @@ impl App {
                                                 egui::vec2(8.0, 14.0),
                                                 egui::Sense::hover(),
                                             );
-                                            ui.painter().circle_filled(dot.center(), 3.5, color);
+                                            ui.painter().circle_filled(
+                                                dot.center(),
+                                                3.5,
+                                                t::tint(color, text_alpha),
+                                            );
+                                            let text_color =
+                                                if is_error { t::danger() } else { t::ink() };
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(&text).size(13.0).color(
-                                                        if is_error {
-                                                            t::danger()
-                                                        } else {
-                                                            t::ink()
-                                                        },
-                                                    ),
+                                                    egui::RichText::new(&text)
+                                                        .size(13.0)
+                                                        .color(t::tint(text_color, text_alpha)),
                                                 )
                                                 .truncate(),
                                             )
@@ -1056,9 +1136,15 @@ impl App {
             self.error = None;
             self.notice = None;
             self.notice_seen = None;
+            self.play.missing_mod = None;
         }
         if show_log {
             self.open_log();
+        }
+        if let Some((row_id, mod_id)) = search_missing {
+            self.error = None;
+            self.play.missing_mod = None;
+            self.search_missing_mod(&row_id, &mod_id);
         }
         if recover {
             self.play.recovery_open = true;
@@ -1103,6 +1189,8 @@ pub(crate) struct App {
     pub(crate) page_key: u8,
     /// 窗口上一帧是否在前台：回到窗口时重新核对内容目录。
     pub(crate) window_focused: bool,
+    /// 侧栏运行中心浮层开关。
+    pub(crate) sidebar_running_open: bool,
     // ---- 各页面和弹窗自己的状态 ----
     /// 启动台：摘要缓存、后台核对和截图墙。
     pub(crate) home: HomeState,
@@ -1155,6 +1243,8 @@ pub(crate) struct App {
     // ---- 后台任务和提示 ----
     /// 正在跑的后台任务；同一时间只有一个。游戏运行不算（见 `play.sessions`）。
     pub(crate) busy: Option<Task>,
+    /// 正在被后台任务写盘的目标版本行 id（独立于切页可清空的表单字段）。
+    pub(crate) busy_row: Option<String>,
     /// 任务的「取消」已经按过。
     pub(crate) cancel_requested: bool,
     /// 正在跑的任务给人看的样子：步骤、进度、刚下载的文件、速度。
@@ -1172,43 +1262,59 @@ pub(crate) struct App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        t::sync(&ctx);
+    /// 非绘制生命周期：`eframe 0.37` 在最小化/遮挡时仍会调用 `logic()`，
+    /// 确保后台会话退出、自动备份、托管退出与最小化恢复绝不挂死。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
-        self.poll_sessions(&ctx);
-        self.poll_accounts(&ctx);
-        self.tick_shots(&ctx);
-        self.poll_update(&ctx);
+        self.poll_sessions(ctx);
+        self.poll_accounts(ctx);
+        self.tick_shots(ctx);
+        self.poll_update(ctx);
         self.poll_duplicate();
         self.poll_chunk_rollback();
-        motion::set_reduced(self.prefs.reduce_motion);
-        self.handle_shortcuts(&ctx);
-        self.drain_icons(&ctx);
-        self.track_window(&ctx);
-        if self.worlds.backup.enabled {
-            ctx.request_repaint_after(Duration::from_secs(60));
-            self.maybe_auto_backup();
-        }
-        let dropped: Vec<PathBuf> = ctx
-            .input_mut(|i| std::mem::take(&mut i.raw.dropped_files))
-            .into_iter()
-            .map(|file| file.path().to_path_buf())
-            .collect();
-        if !dropped.is_empty() {
-            self.content.drop_preview = None;
-            self.handle_drop(&dropped);
-        }
-        // 回到窗口时，文件管理器里做的改动直接反映出来，不用点「重新扫描」。
-        let focused = ctx.input(|i| i.focused);
+        self.track_window(ctx);
+        // 先处理窗口聚焦/手动取消最小化，确保玩家切回窗口取消 `closing_after_sessions` 后同帧绝不误关。
+        let (focused, minimized) = ctx.input(|i| (i.focused, i.viewport().minimized));
         if focused && !self.window_focused {
             self.rescan_if_changed();
             self.gallery.stale = true;
+            self.play.reserved_cache = None;
+            self.invalidate_row_lease_cache();
             if self.page == Page::Worlds {
                 self.reload_saves();
             }
+            self.play.closing_after_sessions = false;
+            if self.play.minimize.launcher_caused && minimized != Some(true) {
+                self.play.minimize.clear();
+            }
+        } else if focused
+            && minimized == Some(false)
+            && self
+                .play
+                .minimize
+                .minimized_at
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(1))
+        {
+            self.play.minimize.clear();
+            self.play.closing_after_sessions = false;
         }
         self.window_focused = focused;
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.play.allow_close {
+            if self.play.pending_force_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.should_prompt_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.play.close_prompt = true;
+            }
+        }
+        if self.worlds.backup.enabled {
+            self.maybe_auto_backup();
+            if let Some(wait) = self.next_auto_backup_in() {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        self.maybe_finish_deferred_close(ctx);
         if self.busy.is_some()
             || self.login.busy
             || self.worlds.rx.is_some()
@@ -1217,7 +1323,9 @@ impl eframe::App for App {
             || self.content.scan_rx.is_some()
             || self.rollback.rx.is_some()
             || self.content.browse_loading
-            || !self.content.icons_pending.is_empty()
+            || (self.page == Page::Content
+                && minimized != Some(true)
+                && !self.content.icons_pending.is_empty())
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1226,9 +1334,26 @@ impl eframe::App for App {
             match self.busy {
                 Some(task) if task.shows_progress() => self.progress_open = task != Task::Mods,
                 Some(_) => {}
-                None => self.notify_if_away(&ctx),
+                None => self.notify_if_away(ctx),
             }
             self.progress_seen = self.busy;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        t::sync(&ctx);
+        motion::set_reduced(self.prefs.reduce_motion);
+        self.handle_shortcuts(&ctx);
+        self.drain_icons(&ctx);
+        let dropped: Vec<PathBuf> = ctx
+            .input_mut(|i| std::mem::take(&mut i.raw.dropped_files))
+            .into_iter()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        if !dropped.is_empty() {
+            self.content.drop_preview = None;
+            self.handle_drop(&dropped);
         }
         #[cfg(debug_assertions)]
         if std::env::var_os("NAILONG_DEBUG_HOVER_CYCLE").is_some() {
@@ -1298,6 +1423,8 @@ impl eframe::App for App {
         self.duplicate_overlay(&ctx);
         self.chunk_rollback_overlay(&ctx);
         self.recovery_overlay(&ctx);
+        self.stop_confirm_overlay(&ctx);
+        self.close_prompt_overlay(&ctx);
         if self.gallery.shots.as_ref().is_some_and(|s| s.viewing()) {
             let faces = self.player_faces(&ctx);
             if let Some(shots) = &mut self.gallery.shots {
@@ -1337,6 +1464,132 @@ impl eframe::App for App {
 const TOAST_SPACE: f32 = 52.0;
 
 impl App {
+    fn close_prompt_overlay(&mut self, ctx: &egui::Context) {
+        if !self.play.close_prompt {
+            return;
+        }
+        if !self.should_prompt_close() {
+            self.play.close_prompt = false;
+            return;
+        }
+        let has_games = self.any_game();
+        let has_work = self.has_active_destructive_work();
+        let game_count = self.play.sessions.len();
+        let task_desc = if self.worlds.busy {
+            "备份或恢复存档"
+        } else if self.rollback.busy {
+            "恢复或创建恢复点"
+        } else if self.chunks.as_ref().is_some_and(|c| c.is_busy()) {
+            "回档区块"
+        } else if self.duplicate.as_ref().is_some_and(|d| d.is_busy()) {
+            "复制版本"
+        } else {
+            match self.busy {
+                Some(Task::Install) => "安装游戏",
+                Some(Task::Mods) => "下载内容",
+                Some(Task::Export) => "导出整合包",
+                Some(Task::Java) => "下载 Java",
+                Some(Task::Files) => "整理内容",
+                Some(Task::Bench) => "测试这台电脑",
+                None => "处理任务",
+            }
+        };
+        let mut minimize = false;
+        let mut close_now = false;
+        let mut cancel = false;
+        let ((), dismissed) = dialog(ctx, "close_prompt", 396.0, |ui| {
+            match (has_games, has_work) {
+                (true, true) => {
+                    dialog_title(
+                        ui,
+                        &format!("还有 {game_count} 个游戏运行中，且正在{task_desc}"),
+                        "最小化到后台可等待游戏与后台操作完成；直接关闭会中断当前任务",
+                    );
+                }
+                (true, false) => {
+                    dialog_title(
+                        ui,
+                        &format!("还有 {game_count} 个游戏正在运行"),
+                        "保持后台运行可记录截图信息，并在退出后自动备份存档",
+                    );
+                }
+                _ => {
+                    dialog_title(
+                        ui,
+                        &format!("正在{task_desc}，现在退出会中断操作"),
+                        "可以继续等待完成，或立即停止并退出",
+                    );
+                }
+            }
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if has_games {
+                        if motion::primary_sized(ui, "最小化到后台", true, 118.0, 34.0, 13.0)
+                        {
+                            minimize = true;
+                        }
+                        ui.add_space(6.0);
+                        if motion::secondary_sized(
+                            ui,
+                            if has_work {
+                                "停止并退出"
+                            } else {
+                                "直接关闭"
+                            },
+                            true,
+                            84.0,
+                            34.0,
+                            13.0,
+                        )
+                        .clicked()
+                        {
+                            close_now = true;
+                        }
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "取消").clicked() {
+                            cancel = true;
+                        }
+                    } else {
+                        if motion::primary_sized(ui, "继续等待", true, 96.0, 34.0, 13.0) {
+                            cancel = true;
+                        }
+                        ui.add_space(6.0);
+                        if danger_button(ui, "停止并退出", 96.0, 34.0).clicked() {
+                            close_now = true;
+                        }
+                    }
+                });
+            });
+        });
+        if dismissed || cancel {
+            self.play.close_prompt = false;
+        } else if minimize {
+            self.play.close_prompt = false;
+            self.play.closing_after_sessions = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        } else if close_now {
+            self.play.close_prompt = false;
+            self.request_force_close(ctx);
+        }
+    }
+
+    /// 处理关闭确认弹窗的「停止并退出 / 直接关闭」：
+    /// 若存在破坏性写盘任务，先请求取消并进入 `pending_force_close` 等待安全收尾，绝不强杀写盘。
+    pub(crate) fn request_force_close(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() {
+            self.cancel_requested = true;
+            cancel::cancel();
+        }
+        if self.has_active_destructive_work() {
+            self.play.pending_force_close = true;
+            self.notice = Some("正在安全收尾当前写入操作，完成后自动退出…".into());
+        } else {
+            self.play.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// 主舞台级联切页键：内容页内部的「已安装/发现/搜索/详情」共用顶部栏，交由内容区自己的子转场处理，
     /// 避免顶栏跟着重影晃动；其余一级页面和「版本↔安装」走主舞台双页合成转场。
     fn stage_key(&self) -> u8 {
